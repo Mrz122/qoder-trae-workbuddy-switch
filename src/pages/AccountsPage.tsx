@@ -99,7 +99,7 @@ import { cn } from "@/lib/utils";
 import { useDocumentVisible } from "@/lib/use-document-visible";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { useScope } from "@/lib/use-scope";
-import { useAccountsStore } from "@/stores/accounts";
+import { isAutoImportSuppressed, unsuppressAutoImport, useAccountsStore } from "@/stores/accounts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useT } from "@/lib/i18n";
 import type { Translate } from "@/lib/i18n";
@@ -112,6 +112,12 @@ import {
 import { formatAbsoluteTime } from "@/lib/catalog-source";
 import { showUndoToast } from "@/lib/undo-toast";
 import { packIsExpired, toDetailPacks, type CreditPackTexts } from "@/lib/credit-packs";
+
+/** 按 region 记录本会话已尝试过自动导入的 uid，避免切换页面卸载重挂载后反复自动导回。 */
+const autoImportTriedUidsByRegion: Record<Region, Set<string>> = {
+  cn: new Set(),
+  global: new Set(),
+};
 
 /**
  * 资源包明细的**文案层**（WorkBuddy 词条域）。
@@ -658,7 +664,7 @@ function RegionPanel({ region }: { region: Region }) {
    *
    * 连续删多个时每条 toast 各自独立（`showUndoToast` 内部**不传固定 id**）。
    */
-  function offerUndo(keys: readonly string[], description?: string) {
+  function offerUndo(keys: readonly string[], description?: string, suppressedUids: readonly string[] = []) {
     showUndoToast({
       title: keys.length === 1 ? t("undo.deletedTitle") : t("undo.batchTitle", { n: keys.length }),
       description,
@@ -674,6 +680,12 @@ function RegionPanel({ region }: { region: Region }) {
             if (!firstError) firstError = e;
           }
         }
+        for (const uid of suppressedUids) {
+          autoImportSuppressedUids.current.delete(uid);
+          unsuppressAutoImport(region, uid);
+        }
+        for (const key of keys) unsuppressAutoImport(region, key);
+        autoImportTriedUidsByRegion[region].clear();
         await reconcileAccounts(region);
         if (firstError) throw firstError;
       },
@@ -693,6 +705,7 @@ function RegionPanel({ region }: { region: Region }) {
       for (const a of targets) {
         try {
           await deleteAccountStore(a.id, region);
+          if (a.uid) autoImportSuppressedUids.current.add(a.uid);
           deleted.push(a);
         } catch {
           failed += 1;
@@ -704,6 +717,7 @@ function RegionPanel({ region }: { region: Region }) {
         offerUndo(
           deleted.map((a) => a.id),
           deleted.length === 1 ? accountUndoLabel(deleted[0]) : undefined,
+          deleted.map((a) => a.uid).filter((uid): uid is string => Boolean(uid)),
         );
       }
     } finally {
@@ -835,13 +849,22 @@ function RegionPanel({ region }: { region: Region }) {
    * 导入成功后 `accounts` 里就有该 uid，`accounts.some(...)` 自然成立，不会重复调用；
    * 导入失败则 uid 已入账，同样不会变成重试循环。
    */
-  const autoImportTriedUids = useRef<Set<string>>(new Set());
+  /**
+   * Deleted WorkBuddy accounts whose local client still has the live session.
+   *
+   * A plain soft delete is not enough: the mount-time auto import below sees that
+   * same session and adds it back. Remember the suppressed UID for this app
+   * session so refresh / navigation cannot immediately undo the deletion. An
+   * explicit import, or an Undo, clears the tombstone and remains authoritative.
+   */
+  const autoImportSuppressedUids = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (loading) return;
     const current = status?.current;
     if (!current) return;
     const uid = current.uid;
     if (!uid) return;
+    if (autoImportSuppressedUids.current.has(uid)) return;
     /* ★ 两种触发情形（issue #246 第 4 条）：
      *
      * ① 客户端登录的账号**还不在账号库**里 —— 原逻辑，没有它就等于没同步；
@@ -854,14 +877,17 @@ function RegionPanel({ region }: { region: Region }) {
      * 在客户端里换人时 uid 对不上，这里直接不触发。这与「回捕」是同一条判据。
      */
     const inStore = accounts.some((a) => isWorkbuddyCurrent(a, current));
+    // 用户主动删除过的账号绝不再由页面自动导回（手动点「从本机导入」不受限）。
+    if (!inStore && isAutoImportSuppressed(region, uid)) return;
     /* `creditMap` 的键是账号 **id**（不是 uid），所以先按 uid 找到那条记录。 */
     const storedAccount = accounts.find((a) => isWorkbuddyCurrent(a, current));
     const currentUidRevoked =
       storedAccount !== undefined &&
       creditMap[storedAccount.id]?.reason === SESSION_REVOKED_REASON;
     if (inStore && !currentUidRevoked) return;
-    if (autoImportTriedUids.current.has(uid)) return;
-    autoImportTriedUids.current.add(uid);
+    const triedUids = autoImportTriedUidsByRegion[region];
+    if (triedUids.has(uid)) return;
+    triedUids.add(uid);
     void importLocalStore(region)
       .then(() => void reconcileAccounts(region))
       .catch(() => {
@@ -1002,9 +1028,28 @@ function RegionPanel({ region }: { region: Region }) {
     setImporting(true);
     try {
       const acc = await importLocalStore(region);
+      if (acc?.uid) {
+        autoImportSuppressedUids.current.delete(acc.uid);
+        autoImportTriedUidsByRegion[region].delete(acc.uid);
+      }
       toast.success(t("wbAccounts.toast.imported"), { description: accountDisplayName(acc) });
     } catch (e) {
-      toast.error(t("wbAccounts.toast.importFail"), { description: api.asError(e) });
+      const detail = api.asError(e);
+      /* ★ issue #271：自动导入被「账号已在回收站中」挡住时，后端只回一句文字，
+         而回收站入口是工具栏上一枚图标 —— 用户找不到它，只会觉得「这个号再也加不回来」。
+         把入口直接放进提示里（sonner action），一句话就能拉回正确路径。
+         判据用后端文案里的「回收站」：那是唯一会走到这里的原因，且文案与 scope 无关。 */
+      if (detail.includes("回收站")) {
+        toast.error(t("wbAccounts.toast.importFail"), {
+          description: detail,
+          action: {
+            label: t("recycleBin.title"),
+            onClick: () => setRecycleOpen(true),
+          },
+        });
+      } else {
+        toast.error(t("wbAccounts.toast.importFail"), { description: detail });
+      }
     } finally {
       setImporting(false);
     }
@@ -1073,8 +1118,11 @@ function RegionPanel({ region }: { region: Region }) {
     setDeleteTarget(null);
     try {
       await deleteAccountStore(a.id, region);
+      // The store records a reload-safe suppression tombstone for uid/id.
+      // Keep the still-logged-in client session from auto-importing this row again.
+      if (a.uid) autoImportSuppressedUids.current.add(a.uid);
       // 软删除成功 ⇒ 弹「已删除 · 撤销」（撤销走 account_restore，与回收站同一命令）。
-      offerUndo([a.id], accountUndoLabel(a));
+      offerUndo([a.id], accountUndoLabel(a), a.uid ? [a.uid] : []);
     } catch (e) {
       toast.error(t("wbAccounts.toast.deleteFail"), { description: api.asError(e) });
     }

@@ -43,7 +43,7 @@
 | 加新交互（先原型、后代码） | [`prototype/`](prototype/) → `index.html` 可直接打开 |
 | 账号页「客户端限流」怎么和网关「限流探测」联动（同一份数据 + 两处入口） | [`prototype/limit-link-proto.html`](prototype/limit-link-proto.html)（可点设计稿，**已落地**）+ [`prototype/verify-limit-link.mjs`](prototype/verify-limit-link.mjs)（34 条行为校验）+ [`specs/MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) §5.9（口径） |
 | 页面 / 列表打开慢，想优化管理面响应速度 | [`superpowers/plans/2026-12-07-management-plane-latency.md`](superpowers/plans/2026-12-07-management-plane-latency.md)（**待拍板**：`/api/status` 的阻塞探测拖住整个进程 + `/api/sessions` 全量枚举） |
-| 查这版改了什么 | [`releases/`](releases/)（最新：[`v2026.12.20352`](releases/v2026.12.20352.md)） |
+| 查这版改了什么 | [`releases/`](releases/)（最新：[`v2026.12.71407`](releases/v2026.12.71407.md)） |
 
 ---
 
@@ -78,6 +78,7 @@
 | [`2026-11-25-external-platforms-design.md`](superpowers/specs/2026-11-25-external-platforms-design.md) | 豆包、Loomy、商汤小浣熊各自拥有五个独立平台入口 | 已实施 · 2026-11-26 |
 | [`2026-11-25-independent-external-platforms.md`](superpowers/plans/2026-11-25-independent-external-platforms.md) | 豆包、Loomy、商汤小浣熊独立平台实施计划 | 已完成 · 2026-11-26 |
 | [`2026-11-25-external-platforms-alignment.md`](superpowers/plans/2026-11-25-external-platforms-alignment.md) | 三个外部平台 × 五个入口的 15 页面逐入口核对矩阵 | 已完成 · 2026-11-26 |
+| [`2026-12-03-open-issue-bugfixes-design.md`](history/2026-12-03-open-issue-bugfixes-design.md) | issues #253 / #256 / #257 / #258、#249 设备绑定保护、#251 / #75 实施与其他 issue 复审方案 | 已实施部分修复；#197 根因、#249 续期阈值与平台验收待确认 · 2026-12-03 |
 
 ### 分期架构（P3–P15）
 

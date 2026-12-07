@@ -1113,6 +1113,9 @@ pub async fn refresh_all_remaining() -> usize {
 /// 判据是「这份凭据刚刚成功访问了上游」—— 一个独立的**正向事实**，不是对
 /// 「账号库变没变」的推断（后者已被 WorkBuddy 侧论证为不可靠）。
 /// issue #108 §P0-C：排除 `SessionDead` 会让永久记录没有任何自愈路径。
+///
+/// ★ 唯一例外是 [`REFRESH_DEAD`]（issue #270）：它说的是「续期凭据死了」，
+/// 而积分探测只证明当前 JWT 有效，对「还能不能换新」零信息 —— 判据见 [`should_thaw`]。
 pub async fn refresh_all_remaining_for(variant: TraeVariant) -> usize {
     let accounts = crate::modules::trae::account::entries_for(variant);
     let mut remaining = load_remaining_for(variant);
@@ -1184,22 +1187,33 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> usize {
     succeeded
 }
 
-/// 自动解冻的判据（**唯一实现**，issue #108 §P0-C）。
+/// 自动解冻的判据（**唯一实现**，issue #108 §P0-C / issue #270 附记）。
 ///
-/// 语义：**这份凭据刚刚成功访问了上游**（取积分成功）⇒ 会话可用 ⇒ 冷却应当清除，
-/// `SessionDead` 也不例外。
+/// 语义：**这份凭据刚刚成功访问了上游**（取积分成功）⇒ 会话可用 ⇒ 冷却应当清除。
 ///
-/// 改造前这里显式排除 `SessionDead`，理由是「积分正常不代表会话可用」。该理由在
-/// 凭据未更新时也站不住 —— `calc_remaining_credits` 用同一个 JWT 打上游，它能成功
-/// 就证明这份凭据有效。而排除的后果是**闭环死锁**：
-/// `SessionDead` ⇒ `disabled` ⇒ 不路由（`note_success` 断掉）⇒ 签到跳过
-/// （`clear_cooldown_for` 轮不到）⇒ 只剩人工「解除冷却」一条路，重启也没用。
+/// ## `RefreshDead` 例外（issue #270 附记）
+///
+/// `RefreshDead`（续期凭据被上游作废）**不在**可解冻之列：积分能拉下来只证明这份
+/// JWT 有效，**不能**证明 `refresh_token` 还能换新。清了它等于「JWT 到期前假装一切
+/// 正常」，到期那天账号直接消失 —— 那正是 issue #270 报的「假绿」。
+///
+/// 这与「可用性」不冲突：`RefreshDead` 本身不会让账号 `disabled`，也不会让签到跳过
+/// （见 `checkin::plan` 与 `trae::pool`），只是保留「需重新登录」这条真实状态。
+/// 而 `SessionDead`（12153 真会话作废）仍然可解冻 —— 它的解冻依据是「用同一份 JWT
+/// 成功访问过上游」，证的就是它自己。
 pub(crate) fn should_thaw(credits: f64, entry: Option<&CooldownEntry>) -> bool {
     credits > 0.0
         && entry
-            .map(|entry| !entry.error_type.is_empty())
+            .map(|entry| !entry.error_type.is_empty() && entry.error_type != REFRESH_DEAD)
             .unwrap_or(false)
 }
+
+/// 续期凭据被上游作废（`20101 / 040012`）时写入的冷却类型。
+///
+/// 与 `SessionDead` 的区别：后者的 JWT 也废了，前者在 `exp` 之前照常可用。
+/// 本仓只有一个写入点（`account::refresh_jwt_for` 的 `terminal` 分支），
+/// 读取点在 `should_thaw` / 签到计划 / 刷新循环 / 网关账号池。
+pub const REFRESH_DEAD: &str = "RefreshDead";
 
 // ---------------------------------------------------------------------------
 // 冷却
@@ -1333,6 +1347,75 @@ pub fn save_cooldown_with_credential_for(
     );
     file.updated_at = Some(store::now_iso());
     let _ = store::write_json(&paths::cooldowns_file_for(variant), &file);
+}
+
+/// 判断一条 `SessionDead` 记录是否其实是「续期凭据已死」（历史数据，issue #270）。
+///
+/// 拆分类型之前，`refresh_jwt_for` 的终态失败写成 `SessionDead`，原因文案由
+/// [`crate::modules::trae::account::refresh_error_message`] 固定为
+/// `refresh_token 已失效（…）—— 重试无效，请重新登录该账号`。
+///
+/// 判据**只认这条文案与上游码**，不按「有没有 refresh_token」猜：真会话作废
+/// （12153）的记录也会带 refresh_token，猜错会把一个还能用的账号标成「不能续期」。
+fn is_legacy_refresh_dead_reason(reason: &str) -> bool {
+    reason.contains("refresh_token 已失效")
+        || (reason.contains("refresh_token") && reason.contains("20101"))
+        || reason.contains("20101/040012")
+        || reason.contains("040012")
+}
+
+/// 一次性迁移（issue #270）：把历史上误记为 `SessionDead` 的「续期凭据已死」
+/// 改写为 [`REFRESH_DEAD`]，只改类型、其余字段（`until` / 指纹 / 判定时刻）原样保留。
+///
+/// ## 为什么需要迁移
+///
+/// 拆类型之前写下的记录，语义是「refresh_token 死了」，但类型是 `SessionDead`。
+/// 不迁移的话它们在**下一次积分探测成功时**仍会被 [`should_thaw`] 清掉 ——
+/// 也就是「假绿」在原数据上继续存在，直到该账号再被刷新失败一次为止（最长一天）。
+///
+/// ## 幂等与安全
+///
+/// - 只匹配 `SessionDead` + 终态文案 ⇒ 跑第二遍没有任何可改的记录，返回 0；
+/// - 进入函数先看文件**存不存在**：不存在就不建空文件（与既有「空表不落盘」一致）；
+/// - 写盘失败则不计入返回值，下一次启动继续尝试（迁移是「能重放」的）。
+///
+/// 由 `scheduler::run_startup_maintenance` 在**排程任务之前**调用：卡片、签到计划、
+/// 刷新循环读的都是这张表，迁移必须先于它们发生。
+pub fn migrate_legacy_refresh_dead_cooldowns() -> usize {
+    let mut migrated = 0;
+    for spec in crate::modules::trae::variant::all_known_specs() {
+        let variant = spec.variant;
+        let path = paths::cooldowns_file_for(variant);
+        if !path.is_file() {
+            continue;
+        }
+        let mut file: CooldownsFile = store::read_json(&path);
+        let mut changed: Vec<String> = Vec::new();
+        for (uid, entry) in file.cooldowns.iter_mut() {
+            if entry.error_type != "SessionDead" || !is_legacy_refresh_dead_reason(&entry.reason) {
+                continue;
+            }
+            entry.error_type = REFRESH_DEAD.to_string();
+            changed.push(uid.clone());
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        file.updated_at = Some(store::now_iso());
+        if store::write_json(&path, &file).is_ok() {
+            for uid in &changed {
+                store::append_log(
+                    &paths::app_log_file(),
+                    &format!(
+                        "冷却记录迁移 [{}]: {uid} 的终态从 SessionDead 改为 RefreshDead（续期凭据已死，JWT 仍可用）",
+                        variant.display_name()
+                    ),
+                );
+            }
+            migrated += changed.len();
+        }
+    }
+    migrated
 }
 
 /// 清除某账号的冷却（默认变体，兼容壳）。
@@ -1748,6 +1831,35 @@ mod tests {
         assert!(!should_thaw(1.0, Some(&empty)));
     }
 
+    /// ★★ issue #270 附记：`RefreshDead` **不得**被「积分拉到了」洗白。
+    ///
+    /// 积分探测用的是同一份 JWT，它成功只证明「现在这份 access token 有效」，
+    /// 对「refresh_token 还能不能换新」零信息。清掉这条记录 = 卡片的「需重新登录」
+    /// 消失、JWT 到期那天账号突然不可用 —— 就是报障里的「假绿」。
+    ///
+    /// 可证伪：把 `should_thaw` 里 `entry.error_type != REFRESH_DEAD` 删掉 ⇒ 本用例红。
+    #[test]
+    fn thaw_does_not_clear_refresh_dead() {
+        let refresh_dead = CooldownEntry {
+            error_type: REFRESH_DEAD.into(),
+            until: 9_999_999_999,
+            reason: "refresh_token 已失效（code=20101/040012）".into(),
+            error_count: 0,
+            credential_exp: Some(1_700_000_000),
+            judged_at: None,
+        };
+        assert!(
+            !should_thaw(12.5, Some(&refresh_dead)),
+            "积分能拉到 ≠ refresh_token 能续期，终态判定不得被清掉"
+        );
+        // 反向对照：同一份「积分成功」对 SessionDead 仍应解冻（它不是同一个缺陷）。
+        let session_dead = CooldownEntry {
+            error_type: "SessionDead".into(),
+            ..refresh_dead.clone()
+        };
+        assert!(should_thaw(12.5, Some(&session_dead)));
+    }
+
     /// ★★ issue #108 §P0-A：凭据指纹必须**双向**成立。
     ///
     /// - `exp` 变了 ⇒ 判定失效（重新登录 / 续期后自动恢复）；
@@ -1838,6 +1950,102 @@ mod tests {
         assert_eq!(snapshots[1].consumed, 0.0);
         assert_eq!(snapshots[2].consumed, 20.0);
         assert_eq!(store::read_json::<Value>(&path), data);
+    }
+
+    /// ★ issue #270：旧数据里「续期凭据已死」的 `SessionDead` 必须被**一次性迁移**
+    /// 成 `RefreshDead`，否则「假绿」会在这条记录上继续存在。
+    ///
+    /// 三条断言同批：① 终态文案的记录被改写（其余字段逐字保留）；
+    /// ② 真会话作废（12153）**不得**被改写；③ 再跑一遍返回 0（幂等）。
+    ///
+    /// 可证伪：把 `is_legacy_refresh_dead_reason` 放宽成「无条件 true」⇒ 第二条红；
+    /// 把迁移函数改成「只返回不改写」⇒ 第一条红。
+    #[test]
+    fn legacy_refresh_dead_cooldowns_are_migrated_once() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::modules::config::HomeOverrideGuard::set(home.path());
+        let variant = TraeVariant::default();
+
+        let mut file = CooldownsFile::default();
+        file.cooldowns.insert(
+            "u-dead-rt".into(),
+            CooldownEntry {
+                error_type: "SessionDead".into(),
+                until: 9_999_999_999,
+                reason: "refresh_token 已失效（code=20101/040012: Token 无效）—— 重试无效，请重新登录该账号"
+                    .into(),
+                error_count: 0,
+                credential_exp: Some(1_700_000_000),
+                judged_at: Some(1_700_000_100),
+            },
+        );
+        file.cooldowns.insert(
+            "u-dead-session".into(),
+            CooldownEntry {
+                error_type: "SessionDead".into(),
+                until: 9_999_999_999,
+                reason: "账号「A」上游失败（HTTP 401, code=12153）".into(),
+                error_count: 0,
+                credential_exp: Some(1_700_000_000),
+                judged_at: Some(1_700_000_100),
+            },
+        );
+        file.cooldowns.insert(
+            "u-rate".into(),
+            CooldownEntry {
+                error_type: "SoftRate".into(),
+                until: 1_800_000_000,
+                reason: "限流".into(),
+                error_count: 0,
+                credential_exp: None,
+                judged_at: None,
+            },
+        );
+        store::write_json(&paths::cooldowns_file_for(variant), &file).unwrap();
+
+        assert_eq!(
+            migrate_legacy_refresh_dead_cooldowns(),
+            1,
+            "只该迁移「续期凭据已死」那一条"
+        );
+
+        let after = load_cooldowns_for(variant);
+        let dead_rt = after.cooldowns.get("u-dead-rt").expect("记录必须还在");
+        assert_eq!(dead_rt.error_type, REFRESH_DEAD);
+        // 其余字段逐字保留：指纹丢了会让「重新登录后自动失效」失效。
+        assert_eq!(dead_rt.until, 9_999_999_999);
+        assert_eq!(dead_rt.credential_exp, Some(1_700_000_000));
+        assert_eq!(dead_rt.judged_at, Some(1_700_000_100));
+        assert!(dead_rt.reason.contains("refresh_token 已失效"));
+
+        assert_eq!(
+            after.cooldowns["u-dead-session"].error_type, "SessionDead",
+            "真会话作废（12153）不是续期凭据问题，不得改写"
+        );
+        assert_eq!(after.cooldowns["u-rate"].error_type, "SoftRate");
+
+        assert_eq!(
+            migrate_legacy_refresh_dead_cooldowns(),
+            0,
+            "迁移必须幂等：第二遍没有可改的记录"
+        );
+    }
+
+    /// 迁移的判据只认「终态文案 / 上游码」，不能按「有没有 refresh_token」猜 ——
+    /// 12153 的记录同样带 refresh_token，猜错就把好账号标成不可续期。
+    #[test]
+    fn legacy_refresh_dead_matcher_only_accepts_terminal_wording() {
+        assert!(is_legacy_refresh_dead_reason(
+            "refresh_token 已失效（code=20101/040012: Token 无效）—— 重试无效，请重新登录该账号"
+        ));
+        assert!(is_legacy_refresh_dead_reason(
+            "刷新 refresh_token 失败 code=20101"
+        ));
+        assert!(!is_legacy_refresh_dead_reason(
+            "账号「A」上游失败（HTTP 401, code=12153）"
+        ));
+        assert!(!is_legacy_refresh_dead_reason("限流"));
+        assert!(!is_legacy_refresh_dead_reason(""));
     }
 
     #[test]

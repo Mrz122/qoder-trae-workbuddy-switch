@@ -96,6 +96,41 @@ fn protocol_error(protocol: Protocol, status: StatusCode, code: &str, message: &
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn record_response_state_outcome(
+    state: &QoderGatewayState,
+    region: QoderRegion,
+    model: &str,
+    uid: &str,
+    started: Instant,
+    status: u16,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: Option<u64>,
+    credits: f64,
+    error: Option<String>,
+    key: Option<&crate::apikey::KeyActor>,
+) {
+    state
+        .record_request(
+            "chat",
+            region,
+            model,
+            status,
+            uid,
+            started.elapsed().as_millis() as i64,
+            false,
+            prompt_tokens as i64,
+            completion_tokens as i64,
+            cached_tokens,
+            credits,
+            error,
+            key.map(|actor| actor.key_id.as_str()),
+            key.map(|actor| actor.scope),
+        )
+        .await;
+}
+
 fn with_retry_after(mut response: Response, seconds: Option<i64>) -> Response {
     if let Some(seconds) = seconds {
         response.headers_mut().insert(
@@ -590,7 +625,7 @@ pub async fn chat_for_region_once(
     // 限额护栏（三条，`0` = 关闭）：一次请求取一次配置快照，循环里不再读锁。
     let quota_limits = config.quota_limits();
     // 非 OpenAI 入口先转成 OpenAI chat 形态（中继内部只认一份形态）。
-    let mut openai_payload = match protocol {
+    let openai_payload = match protocol {
         Protocol::OpenAi => parsed.clone(),
         // ★ Qoder 上游只读 message content 里的结构化 `image_url` parts ⇒
         // Anthropic 的 `image` block 必须转成多模态 part，不能只取文本
@@ -599,16 +634,7 @@ pub async fn chat_for_region_once(
         Protocol::Anthropic => crate::protocol::anthropic::to_upstream_request_with_images(&parsed),
         Protocol::Responses => payload::responses_to_chat(&parsed),
     };
-    // Resolve identity before history trimming can drop the first user turn.
     let sticky_key = payload::sticky_identity_for_request(&parsed, &headers, &openai_payload);
-    if let Some(messages) = openai_payload.get("messages").cloned() {
-        if let Some(object) = openai_payload.as_object_mut() {
-            object.insert(
-                "messages".into(),
-                crate::protocol::responses::trim_chat_messages(&messages),
-            );
-        }
-    }
     let wants_stream = payload::wants_stream(&parsed);
     let catalog = state.catalog_for(region).await;
 
@@ -752,9 +778,17 @@ pub async fn chat_for_region_once(
                 }
             }
         }
+        // ★ issue #248：出站指纹脱敏 —— 与 WorkBuddy / Trae 侧**同一张表**
+        // （`outbound::sanitize`）。Qoder 国际版对「不是官方客户端」的身份句
+        // （`You are ZCode, an interactive agent` / `You are an AI agent powered by
+        // DeepSeek Harness`）同样做逐字匹配并整单拒绝，而本模块此前**完全没接**这一步：
+        // 账号、设备头、额度都正常，客户端却每次都被拒。脱敏表默认开（与 WB 侧
+        // `sanitize_fingerprints` 默认 true 同判据），故这里不额外加开关 ——
+        // 多一个只对 Qoder 生效的开关只会让「同一句为什么这个通道能过」变复杂。
+        sanitize_outbound_body(&mut body_value);
+
         Ok(cosy::qoder_encode(body_value.to_string().as_bytes()))
     };
-
     /* ★ issue #72：本次是否走结构化工具历史，以及「已知不被接受」的记忆。
     记忆命中 ⇒ 直接文本模式，不再每次先撞一次 400（见 `qoder::degrade`）。 */
     let mut structured = api::structured_tool_history_for(&openai_payload, &meta, region);
@@ -1540,24 +1574,26 @@ async fn aggregate_relay(
             buddy_switch_core::modules::config::now_ms(),
         );
     }
-    state
-        .record_request(
-            "chat",
-            region,
-            model,
-            log_status,
-            uid,
-            started.elapsed().as_millis() as i64,
-            false,
-            prompt_tokens as i64,
-            completion_tokens as i64,
-            cached_tokens,
-            credits,
-            log_error,
-            key.as_ref().map(|actor| actor.key_id.as_str()),
-            key.as_ref().map(|actor| actor.scope),
-        )
-        .await;
+    if !matches!(protocol, Protocol::Responses) || aggregated.upstream_error.is_some() {
+        state
+            .record_request(
+                "chat",
+                region,
+                model,
+                log_status,
+                uid,
+                started.elapsed().as_millis() as i64,
+                false,
+                prompt_tokens as i64,
+                completion_tokens as i64,
+                cached_tokens,
+                credits,
+                log_error,
+                key.as_ref().map(|actor| actor.key_id.as_str()),
+                key.as_ref().map(|actor| actor.scope),
+            )
+            .await;
+    }
 
     if let Some(error) = &aggregated.upstream_error {
         // 信封层排队（403 + `10605` / `isQueued`）：报 429 + 明确「不是账号问题」。
@@ -1592,18 +1628,111 @@ async fn aggregate_relay(
                 },
                 model,
             );
-            if let (Some((scope, transcript)), Some(response_id), Some(output)) = (
-                response_state_chain.as_ref(),
-                object.get("id").and_then(Value::as_str),
-                object.get("output").and_then(Value::as_array),
-            ) {
-                crate::protocol::responses::remember_response_state(
+            if let Some((scope, transcript)) = response_state_chain.as_ref() {
+                let Some(response_id) = object.get("id").and_then(Value::as_str) else {
+                    let message = "Responses 上游响应缺少 ID，无法保存续接状态";
+                    record_response_state_outcome(
+                        &state,
+                        region,
+                        model,
+                        uid,
+                        started,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        credits,
+                        Some(message.to_string()),
+                        key.as_deref(),
+                    )
+                    .await;
+                    let mut response = protocol_error(
+                        protocol,
+                        StatusCode::BAD_GATEWAY,
+                        "response_state_unavailable",
+                        message,
+                    );
+                    crate::routes::fallback::suppress_fallback(&mut response);
+                    return response;
+                };
+                let Some(output) = object.get("output").and_then(Value::as_array) else {
+                    let message = "Responses 上游响应缺少 output，无法保存续接状态";
+                    record_response_state_outcome(
+                        &state,
+                        region,
+                        model,
+                        uid,
+                        started,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        credits,
+                        Some(message.to_string()),
+                        key.as_deref(),
+                    )
+                    .await;
+                    let mut response = protocol_error(
+                        protocol,
+                        StatusCode::BAD_GATEWAY,
+                        "response_state_unavailable",
+                        message,
+                    );
+                    crate::routes::fallback::suppress_fallback(&mut response);
+                    return response;
+                };
+                let continuation_warning = crate::protocol::responses::remember_response_state(
                     scope,
                     response_id,
                     transcript,
                     output,
-                );
+                )
+                .err();
+                if let Some(message) = continuation_warning.as_ref() {
+                    // The upstream answer is already complete. Preserve it and
+                    // report that only continuation state was unavailable.
+                    let mut object = object;
+                    if let Some(record) = object.as_object_mut() {
+                        record.insert(
+                            "x_buddy_switch_continuation_warning".to_string(),
+                            Value::String(message.clone()),
+                        );
+                    }
+                    record_response_state_outcome(
+                        &state,
+                        region,
+                        model,
+                        uid,
+                        started,
+                        StatusCode::OK.as_u16(),
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        credits,
+                        Some(format!(
+                            "Responses continuation state was not saved: {message}"
+                        )),
+                        key.as_deref(),
+                    )
+                    .await;
+                    return axum::Json(object).into_response();
+                }
             }
+            record_response_state_outcome(
+                &state,
+                region,
+                model,
+                uid,
+                started,
+                StatusCode::OK.as_u16(),
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                credits,
+                None,
+                key.as_deref(),
+            )
+            .await;
             axum::Json(object).into_response()
         }
         Protocol::OpenAi => axum::Json(chat()).into_response(),
@@ -1612,6 +1741,31 @@ async fn aggregate_relay(
             axum::Json(message).into_response()
         }
     }
+}
+
+/// 出站指纹脱敏（issue #248）：改写 `messages[]` 与 `prompt` 里「不是官方客户端」
+/// 的模板句，返回是否改写过。
+///
+/// 与 WorkBuddy / Trae 侧**同一张表**（[`crate::outbound::sanitize`]），判定口径只有
+/// 一处：任何产品线的出站正文都该在发送边界过一遍这张表，否则「同一句在 A 通道能过、
+/// 在 B 通道被拒」会变成一张靠用户报障才能发现的差异表。
+///
+/// 只动**已知指纹串**（身份句 / 裸 `11128` / billing header），普通内容逐字保留。
+fn sanitize_outbound_body(body: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        changed = crate::outbound::sanitize_messages(messages);
+    }
+    // `prompt` 是同一段最新用户文本的副本（服务端高亮用），漏掉它等于原文又从
+    // 另一个字段漏出去。
+    if let Some(Value::String(prompt)) = body.get_mut("prompt") {
+        let cleaned = crate::outbound::sanitize_text(prompt);
+        if cleaned != *prompt {
+            *prompt = cleaned;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 聚合结果 → `chat.completion`（OpenAI / Anthropic 两个出口共用的一份形状）。
@@ -1657,6 +1811,45 @@ fn chat_completion_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// issue #248：Qoder 出站正文必须和 WB / Trae 走**同一张**脱敏表。
+    ///
+    /// 可证伪：把 [`sanitize_outbound_body`] 里对 `messages` 的处理删掉 ⇒
+    /// 第一段断言红（身份句原样出站，上游整单拒绝）；只处理 `messages` 不处理
+    /// `prompt` ⇒ 第二段红（原文从副本字段漏出）。
+    #[test]
+    fn outbound_body_is_sanitized_like_other_products() {
+        let mut body = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "You are ZCode, an interactive agent.\n\nBe brief."},
+                {"role": "user", "content": "hi"},
+            ],
+            "prompt": "You are an AI agent powered by DeepSeek Harness.",
+        });
+        assert!(sanitize_outbound_body(&mut body));
+
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            !system
+                .to_lowercase()
+                .contains("you are zcode, an interactive agent"),
+            "身份句必须被改写: {system}"
+        );
+        assert!(system.ends_with("Be brief."), "其余内容逐字保留: {system}");
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(
+            !prompt
+                .to_lowercase()
+                .contains("powered by deepseek harness"),
+            "prompt 副本同样要改写: {prompt}"
+        );
+        assert_eq!(body["messages"][1]["content"], "hi", "普通内容不得改动");
+
+        // 无指纹时不动，且返回 false（便于调用点做「本轮是否改写过」的诊断）。
+        let mut clean = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(!sanitize_outbound_body(&mut clean));
+        assert_eq!(clean["messages"][0]["content"], "hi");
+    }
 
     /// `usage_credits`：取 `credits`，缺失回落 `original_credits`；非法值一律 0。
     ///

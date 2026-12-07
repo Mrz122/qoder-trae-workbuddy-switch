@@ -22,6 +22,8 @@ const FEATURES: &[&str] = &[
     "github.com/anthropics/",
     "11128",
     "You are an interactive agent in TraeCode",
+    // dsh `@deepseek-ai/dsh-file-reference` 的 FILE_REFERENCE_PROMPT 首句前缀。
+    "Tokens prefixed with @",
 ];
 
 /// 改写层：逐字替换对，每句只改一个词。
@@ -61,6 +63,18 @@ const REWRITES: &[(&str, &str)] = &[
         "You are an interactive agent in TraeCode",
         "You are an interactive agent in the Trae IDE",
     ),
+    // DeepSeek Harness 0.2.x `@deepseek-ai/dsh-file-reference` 的 FILE_REFERENCE_PROMPT
+    // 首句。WorkBuddy 国内版把这一句和紧随的
+    // “Relative paths resolve from the workspace root” 连在一起做逐字匹配
+    // （两句各自单独出现是 200），命中即 HTTP 400 + `code: 11128`
+    // （`Illegal API invocation from an unapproved channel`）。
+    // 与 #204 相关，但那条的 developer 角色已由 normalize_developer_role 处理，
+    // 且还混有 Qoder；本规则只覆盖这一句。只在 `paths` 前插入 `file`，语义不变。
+    // 带结尾句号：官方常量以句号收束后再接后句，句号是匹配边界的一部分。
+    (
+        "Tokens prefixed with @ are paths the user explicitly referenced.",
+        "Tokens prefixed with @ are file paths the user explicitly referenced.",
+    ),
 ];
 
 /// 裸键名兜底替换值（`header` → `hdr`，破坏逐字匹配但保留可读性）。
@@ -87,6 +101,20 @@ fn harness_identity_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?i)you are an ai agent powered by deepseek harness").expect("静态正则合法")
     })
+}
+
+/// 身份句改写目标：把 `an interactive agent` 补成 `an interactive coding agent`。
+const ZCODE_IDENTITY_REPLACEMENT: &str = "You are ZCode, an interactive coding agent";
+
+/// `(?i)you are zcode, an interactive agent` —— ZCode 客户端身份句（issue #248）。
+///
+/// Qoder（国际版）对这条身份句做逐字匹配，命中即整单拒绝（`Qoder 国际版拒客户端访问`）：
+/// 客户端本身没坏、账号也没坏，只是「不是官方客户端」。与
+/// [`harness_identity_re`] 同款处理 —— 大小写不敏感匹配、只改这一处措辞
+/// （`an interactive agent` → `an interactive coding agent`），语义不变。
+fn zcode_identity_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)you are zcode, an interactive agent").expect("静态正则合法"))
 }
 
 /// `(?i)x-anthropic-billing-header:[^;\n]*;?\s*` —— 键值形态整段删除。
@@ -120,6 +148,7 @@ pub fn has_fingerprint(text: &str) -> bool {
     FEATURES.iter().any(|feature| text.contains(feature))
         || bare_header_re().is_match(text)
         || harness_identity_re().is_match(text)
+        || zcode_identity_re().is_match(text)
 }
 
 /// 单段文本净化：预检不中直接返回原串。
@@ -138,6 +167,12 @@ pub fn sanitize_text(text: &str) -> String {
     if harness_identity_re().is_match(&out) {
         out = harness_identity_re()
             .replace_all(&out, HARNESS_IDENTITY_REPLACEMENT)
+            .into_owned();
+    }
+
+    if zcode_identity_re().is_match(&out) {
+        out = zcode_identity_re()
+            .replace_all(&out, ZCODE_IDENTITY_REPLACEMENT)
             .into_owned();
     }
 
@@ -319,6 +354,34 @@ mod tests {
         ));
     }
 
+    /// 回归（issue #248）：Qoder（国际版）对 ZCode 的身份句做逐字匹配，
+    /// 命中即拒（「通过客户端调用会被拒，网页调用不会」）。
+    ///
+    /// 可证伪：去掉 [`zcode_identity_re`] 的 `(?i)` ⇒ 全小写那条残留原文；
+    /// 从 [`has_fingerprint`] / [`sanitize_text`] 里摘掉该正则 ⇒ 三条都红。
+    #[test]
+    fn zcode_identity_line_is_rewritten_in_any_case() {
+        for source in [
+            "You are ZCode, an interactive agent.",
+            "you are zcode, an interactive agent\n\nYou are a coding agent.",
+        ] {
+            let cleaned = sanitize_text(source);
+            assert!(
+                !cleaned
+                    .to_lowercase()
+                    .contains("you are zcode, an interactive agent"),
+                "改写后不得残留可被逐字匹配的原文: {cleaned}"
+            );
+        }
+        // 只改这一处措辞，标点与其余内容逐字保留。
+        assert_eq!(
+            sanitize_text("You are ZCode, an interactive agent."),
+            "You are ZCode, an interactive coding agent."
+        );
+        // 预检同源：大小写不敏感，否则预检不中时改写永不执行。
+        assert!(has_fingerprint("YOU ARE ZCODE, AN INTERACTIVE AGENT"));
+    }
+
     /// 护栏：`FEATURES` 预检与 `REWRITES` 规则必须成对。
     ///
     /// `sanitize_text` 在预检不中时直接返回原文，只加 `REWRITES` 而不加
@@ -429,6 +492,43 @@ mod tests {
             cleaned.contains("that helps the USER with software engineering tasks."),
             "句子其余部分必须逐字保留（语义不变）: {cleaned}"
         );
+    }
+
+    /// 回归：DeepSeek Harness 的 `@` 文件引用句（与 issue #204 相关，但是另一条指纹）。
+    ///
+    /// WorkBuddy 国内版把首句和 “Relative paths resolve from the workspace root”
+    /// 连在一起逐字拦截，命中即 400 / `11128`。单独一句是 200。
+    /// 在 BuddySwitch 2026.12.40920 上，把完整 agent 系统提示里的这一处
+    /// `paths` 改成 `file paths` 后，同一条请求返回 200。
+    ///
+    /// 可证伪：删掉 `REWRITES` 里这条，本用例立刻红；只加 `FEATURES` 不加
+    /// `REWRITES`，原文残留，下面的 `contains` 断言也会红。
+    #[test]
+    fn dsh_file_reference_sentence_is_rewritten() {
+        let source = "Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root";
+        assert!(has_fingerprint(source), "预检必须命中，否则改写层永不执行");
+
+        let cleaned = sanitize_text(source);
+        assert!(
+            !cleaned.contains("are paths the user explicitly referenced."),
+            "第一句必须改写: {cleaned}"
+        );
+        assert_eq!(
+            cleaned,
+            "Tokens prefixed with @ are file paths the user explicitly referenced. Relative paths resolve from the workspace root",
+            "只插入一个词，后句与标点逐字保留"
+        );
+
+        let again = sanitize_text(&cleaned);
+        assert_eq!(again, cleaned, "改写必须幂等，不能反复插入 file");
+    }
+
+    /// 后句单独出现时上游不拦截，预检也不该把它拉进净化（避免无谓 trim）。
+    #[test]
+    fn workspace_root_sentence_alone_is_not_a_fingerprint() {
+        let source = "Relative paths resolve from the workspace root";
+        assert!(!has_fingerprint(source));
+        assert_eq!(sanitize_text(source), source);
     }
 
     /// 反向：`TraeCode` 只出现在用户自己的对话内容里时也必须被改写 ——

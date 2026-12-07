@@ -13,6 +13,8 @@
 //! 任一通道漏一个字段，前端就会在某些入口拿到 `undefined`，而这在编译期看不出来。
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,7 +34,7 @@ use crate::modules::trae::{
 };
 
 /// 账号库中的一条账号记录（持久化形态，键名与参考实现一致）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawAccount {
     /// 展示名。
     #[serde(default)]
@@ -65,7 +67,7 @@ pub struct RawAccount {
 }
 
 /// 账号库文件（**G-b**：设备绑定放「文件容器」，不放账号记录）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountsFile {
     #[serde(default)]
     pub accounts: Vec<RawAccount>,
@@ -103,8 +105,8 @@ pub struct AccountsFile {
 
 /// 把 `uid` 绑定到某个 `device_id`（**只写不删**：`None` / 空串不改变既有绑定）。
 ///
-/// 删除一律由三条不变式各自的调用点显式 `remove` —— 「`None` 该不该清掉旧绑定」
-/// 在不同路径上答案不同（I-3 要清、导入缺 `device_id` 时不该清），
+/// 删除一律由各调用点显式 `remove` —— 「`None` 该不该清掉旧绑定」
+/// 在不同路径上答案不同（例如账号迁移、会话替换），
 /// 由本函数统一猜会让其中一条悄悄变错。
 fn bind_device(file: &mut AccountsFile, uid: &str, device_id: Option<&str>) {
     if let Some(device_id) = device_id.map(str::trim).filter(|value| !value.is_empty()) {
@@ -152,14 +154,127 @@ pub fn load_accounts_for(variant: TraeVariant) -> AccountsFile {
     store::read_json(&paths::accounts_file_for(variant))
 }
 
+fn with_accounts_file_lock<T>(
+    path: &Path,
+    operation: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建账号库目录失败: {error}"))?;
+    }
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&lock_path)
+        .map_err(|error| format!("打开账号库锁失败: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("锁定账号库失败: {error}"))?;
+    operation(path)
+}
+
+fn read_accounts_for_write(path: &Path) -> Result<AccountsFile, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AccountsFile::default());
+        }
+        Err(error) => return Err(format!("读取账号库失败: {error}")),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| format!("解析账号库失败，已拒绝覆盖: {error}"))
+}
+
+fn save_accounts_at(path: &Path, accounts: &AccountsFile) -> Result<(), String> {
+    with_accounts_file_lock(path, |path| {
+        let current = read_accounts_for_write(path)?;
+        for (uid, current_device_id) in &current.device_bindings {
+            let current_account = current
+                .accounts
+                .iter()
+                .find(|account| resolve_user_id(account) == *uid);
+            let Some(current_account) = current_account else {
+                continue;
+            };
+            let next_account = accounts
+                .accounts
+                .iter()
+                .find(|account| resolve_user_id(account) == *uid);
+            let Some(next_account) = next_account else {
+                continue;
+            };
+
+            // This is a complete-snapshot compatibility API, including normal
+            // metadata edits. It must reject only a stale credential or binding
+            // version, not an intentionally changed display name / remark.
+            let credentials_unchanged = next_account.user_id == current_account.user_id
+                && next_account.jwt == current_account.jwt
+                && next_account.refresh_token == current_account.refresh_token;
+            let binding_unchanged =
+                accounts.device_bindings.get(uid).map(String::as_str) == Some(current_device_id);
+            if credentials_unchanged && binding_unchanged {
+                continue;
+            }
+            return Err(format!(
+                "账号 {uid} 的身份、认证凭据或设备绑定与当前账号库不同，已拒绝覆盖；请重新加载后重试"
+            ));
+        }
+        store::write_json(path, accounts)
+    })
+}
+
+fn mutate_accounts_at<T>(
+    path: &Path,
+    operation: impl FnOnce(&mut AccountsFile) -> Result<T, String>,
+) -> Result<T, String> {
+    with_accounts_file_lock(path, |path| {
+        let mut accounts = read_accounts_for_write(path)?;
+        let original = accounts.clone();
+        let result = operation(&mut accounts)?;
+        if accounts != original {
+            store::write_json(path, &accounts)?;
+        }
+        Ok(result)
+    })
+}
+
+/// 在同一把跨进程文件锁下重新读取、修改并写回账号库。
+pub fn mutate_accounts_for<T>(
+    variant: TraeVariant,
+    operation: impl FnOnce(&mut AccountsFile) -> Result<T, String>,
+) -> Result<T, String> {
+    mutate_accounts_at(&paths::accounts_file_for(variant), operation)
+}
+
+fn load_accounts_checked_for(variant: TraeVariant) -> Result<AccountsFile, String> {
+    let path = paths::accounts_file_for(variant);
+    with_accounts_file_lock(&path, read_accounts_for_write)
+}
+
+/// 按区域在同一把跨进程文件锁下重新读取、修改并写回账号库。
+pub fn mutate_accounts_for_region<T>(
+    region: super::region::TraeRegion,
+    operation: impl FnOnce(&mut AccountsFile) -> Result<T, String>,
+) -> Result<T, String> {
+    mutate_accounts_at(&paths::accounts_file_for_region(region), operation)
+}
+
 /// 写入账号库（默认变体，兼容壳）。
 pub fn save_accounts(accounts: &AccountsFile) -> Result<(), String> {
     save_accounts_for(TraeVariant::default(), accounts)
 }
 
-/// 写入账号库（按变体分家）。
+/// 写入账号库完整快照（按变体分家）。
+///
+/// 已绑定账号的 UID、认证凭据与绑定必须仍等于磁盘上的最新值，否则拒绝旧快照覆盖。
+/// 展示名、备注和时间戳属于可变元数据，不参与认证冲突判断；生产环境中的增量改动
+/// 仍应使用 [`mutate_accounts_for`]，避免快照覆盖并发发生的元数据修改。
 pub fn save_accounts_for(variant: TraeVariant, accounts: &AccountsFile) -> Result<(), String> {
-    store::write_json(&paths::accounts_file_for(variant), accounts)
+    save_accounts_at(&paths::accounts_file_for(variant), accounts)
 }
 
 /// 读取分组（默认变体，兼容壳）。
@@ -225,15 +340,18 @@ pub fn load_accounts_for_region(region: super::region::TraeRegion) -> AccountsFi
     store::read_json(&paths::accounts_file_for_region(region))
 }
 
-/// 写入某**区域**的账号库。
+/// 写入某**区域**的账号库完整快照。
 ///
 /// ⚠️ 必须**整体回存** `AccountsFile`，不得字面重建容器 —— 否则 `device_bindings`
 /// 会被清空（见该字段的三条不变式）。
+/// 已绑定账号的 UID、认证凭据与绑定必须仍等于磁盘上的最新值，否则拒绝旧快照覆盖。
+/// 展示名、备注和时间戳属于可变元数据，不参与认证冲突判断；生产环境中的增量改动
+/// 仍应使用 [`mutate_accounts_for_region`]，避免快照覆盖并发发生的元数据修改。
 pub fn save_accounts_for_region(
     region: super::region::TraeRegion,
     accounts: &AccountsFile,
 ) -> Result<(), String> {
-    store::write_json(&paths::accounts_file_for_region(region), accounts)
+    save_accounts_at(&paths::accounts_file_for_region(region), accounts)
 }
 
 /// 读取某区域的账号并附带解析后的 uid（过滤掉无法确定 uid 的脏记录）。
@@ -536,15 +654,6 @@ pub fn add_manual_for(
         .filter(|uid| !uid.is_empty())
         .ok_or("无法从 JWT 解析 UserID，请检查格式")?;
 
-    let mut accounts = load_accounts_for(variant);
-    if accounts
-        .accounts
-        .iter()
-        .any(|account| resolve_user_id(account) == uid)
-    {
-        return Err("该账号已存在".into());
-    }
-
     let name = if name.trim().is_empty() {
         // 未提供名字时用 uid 尾 6 位兜底，保证列表里可区分。
         format!("账号{}", &uid[uid.len().saturating_sub(6)..])
@@ -553,16 +662,25 @@ pub fn add_manual_for(
     };
 
     let now = store::now_iso();
-    accounts.accounts.push(RawAccount {
-        name,
-        user_id: Some(uid.clone()),
-        jwt: jwt_value.to_string(),
-        refresh_token: None,
-        added_at: Some(now.clone()),
-        updated_at: Some(now),
-        remark: None,
-    });
-    save_accounts_for(variant, &accounts)?;
+    mutate_accounts_for(variant, |accounts| {
+        if accounts
+            .accounts
+            .iter()
+            .any(|account| resolve_user_id(account) == uid)
+        {
+            return Err("该账号已存在".into());
+        }
+        accounts.accounts.push(RawAccount {
+            name,
+            user_id: Some(uid.clone()),
+            jwt: jwt_value.to_string(),
+            refresh_token: None,
+            added_at: Some(now.clone()),
+            updated_at: Some(now),
+            remark: None,
+        });
+        Ok(())
+    })?;
 
     if let Some(group) = group_id.filter(|g| !g.trim().is_empty()) {
         move_to_group_for(variant, &uid, Some(group))?;
@@ -591,9 +709,9 @@ pub fn import_local() -> Result<RawAccount, String> {
 /// 1. 读哪个 userData 目录（见 [`crate::modules::trae::profile::extract_local_jwt_for`]）；
 /// 2. 写进哪个账号库（见 [`paths::accounts_file_for`]）—— 两条产品线的账号库彼此独立。
 ///
-/// 落库时同时写 `uid → device_id` 绑定（[`AccountsFile::device_bindings`]，**G-b**）：
-/// 导入读的是哪个目录，续期就该用**那个目录那台设备**的私钥签名 —— 客户端换过设备、
-/// 或本变体有多个候选目录时，「活跃目录里的那一条」未必是这台。
+/// 本机导入不会用当前设备身份覆盖已有绑定。客户端升级可能让当前设备 ID 漂移，
+/// 但旧会话仍绑定原设备；现有数据模型没有服务端会话 ID，无法仅凭 JWT 字符串判断
+/// 这次导入是否建立了新会话。检测到设备 ID 与已有绑定冲突时拒绝导入，要求显式重新授权。
 pub fn import_local_for(variant: TraeVariant) -> Result<RawAccount, String> {
     // 用 `import_local_login_for` 而不是 `extract_local_jwt_for`：除了 uid 与凭据，
     // 还需要它一并给出的 `device_id` —— 那是**同一个来源目录**里的设备身份，
@@ -604,41 +722,57 @@ pub fn import_local_for(variant: TraeVariant) -> Result<RawAccount, String> {
     let device_id = login.device_id;
     let refresh_token = login.refresh_token;
 
-    let mut accounts = load_accounts_for(variant);
-    let now = store::now_iso();
-
-    let record = match accounts
-        .accounts
-        .iter_mut()
-        .find(|account| resolve_user_id(account) == uid)
-    {
-        Some(existing) => {
-            existing.jwt = jwt_value;
-            existing.refresh_token = refresh_token.clone();
-            existing.user_id = Some(uid.clone());
-            existing.updated_at = Some(now);
-            existing.clone()
-        }
-        None => {
-            let record = RawAccount {
-                name: format!("账号{}", &uid[uid.len().saturating_sub(6)..]),
-                user_id: Some(uid.clone()),
-                jwt: jwt_value,
-                refresh_token: refresh_token.clone(),
-                added_at: Some(now.clone()),
-                updated_at: Some(now),
-                remark: None,
+    let imported_device_id = device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let record = mutate_accounts_for(variant, |accounts| {
+        if let Some(bound_device_id) = accounts.device_bindings.get(&uid) {
+            let Some(current_device_id) = imported_device_id else {
+                return Err(
+                    "本机 Trae 登录态未提供设备身份，无法验证它是否仍对应此账号已保存的设备绑定。本次导入已取消；请恢复设备身份信息，或通过 Buddy Switch 重新授权该账号后再导入。".into(),
+                );
             };
-            accounts.accounts.push(record.clone());
-            record
+            if current_device_id != bound_device_id.trim() {
+                return Err(
+                    "本机 Trae 登录态的设备身份与此账号已保存的绑定不一致。为避免把旧会话错绑到新设备，本次导入已取消；请通过 Buddy Switch 重新授权该账号后再导入。".into(),
+                );
+            }
         }
-    };
+        let now = store::now_iso();
+        let record = match accounts
+            .accounts
+            .iter_mut()
+            .find(|account| resolve_user_id(account) == uid)
+        {
+            Some(existing) => {
+                existing.jwt = jwt_value.clone();
+                existing.refresh_token = refresh_token.clone();
+                existing.user_id = Some(uid.clone());
+                existing.updated_at = Some(now);
+                existing.clone()
+            }
+            None => {
+                let record = RawAccount {
+                    name: format!("账号{}", &uid[uid.len().saturating_sub(6)..]),
+                    user_id: Some(uid.clone()),
+                    jwt: jwt_value.clone(),
+                    refresh_token: refresh_token.clone(),
+                    added_at: Some(now.clone()),
+                    updated_at: Some(now),
+                    remark: None,
+                };
+                accounts.accounts.push(record.clone());
+                record
+            }
+        };
 
-    // 记录**这次导入用的是哪台设备**（`Some` 才写）。
-    // 取不到时**不动**既有绑定：宁可留旧值（下次续期仍可能对），也不要用一个空值把
-    // 「本来正确的绑定」清掉 —— 后者会让续期退回「猜活跃目录」，且用户无从察觉。
-    bind_device(&mut accounts, &uid, device_id.as_deref());
-    save_accounts_for(variant, &accounts)?;
+        // 已有绑定只能由 OAuth 明确创建新会话时更新；普通导入只补尚不存在的绑定。
+        if !accounts.device_bindings.contains_key(&uid) {
+            bind_device(accounts, &uid, imported_device_id);
+        }
+        Ok(record)
+    })?;
     if let Some(snapshot) = paths::profile_dir_for(variant, &uid).filter(|path| path.is_dir()) {
         let sync_result =
             crate::modules::trae::profile::backup_storage_before_write(&snapshot, variant)
@@ -718,17 +852,19 @@ pub fn sweep_trash_entries(entries: &mut Vec<TrashEntry>, now: i64) -> usize {
 ///
 /// 账号不存在 ⇒ `Err`（**不静默成功**，与 WorkBuddy 侧同形）。
 pub fn trash_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
-    let mut accounts = load_accounts_for_region(region);
-    let Some(index) = accounts
-        .accounts
-        .iter()
-        .position(|account| resolve_user_id(account) == user_id)
-    else {
-        return Err("账号不存在".into());
-    };
-    let account = accounts.accounts.remove(index);
-    // I-2：删账号一并摘下设备绑定 —— 但**移入回收站**（而非丢弃），恢复时还原。
-    let device_id = accounts.device_bindings.remove(user_id);
+    let (account, device_id) = mutate_accounts_for_region(region, |accounts| {
+        let Some(index) = accounts
+            .accounts
+            .iter()
+            .position(|account| resolve_user_id(account) == user_id)
+        else {
+            return Err("账号不存在".into());
+        };
+        let account = accounts.accounts.remove(index);
+        // I-2：删账号一并摘下设备绑定 —— 但**移入回收站**（而非丢弃），恢复时还原。
+        let device_id = accounts.device_bindings.remove(user_id);
+        Ok((account, device_id))
+    })?;
 
     // 分组关系同样移入回收站（恢复时还原），并从 live 分组文件移除（避免「孤儿成员」复活）。
     let groups_path = paths::groups_file_for_region(region);
@@ -747,7 +883,6 @@ pub fn trash_for_region(region: TraeRegion, user_id: &str) -> Result<(), String>
     });
     sweep_trash_entries(&mut trash, now);
 
-    save_accounts_for_region(region, &accounts)?;
     store::write_json(&paths::accounts_trash_file_for_region(region), &trash)?;
     store::write_json(&groups_path, &groups)?;
     Ok(())
@@ -764,23 +899,25 @@ pub fn restore_for_region(region: TraeRegion, user_id: &str) -> Result<(), Strin
     else {
         return Err("回收站中没有该账号".into());
     };
-    let mut accounts = load_accounts_for_region(region);
-    if accounts
-        .accounts
-        .iter()
-        .any(|account| resolve_user_id(account) == user_id)
-    {
-        return Err("账号库中已存在该账号，无法恢复".into());
-    }
-    let entry = trash.remove(index);
-    // 还原设备绑定（I-2 的逆操作）。
-    if let Some(device_id) = entry.device_id.clone() {
-        accounts
-            .device_bindings
-            .insert(user_id.to_string(), device_id);
-    }
-    accounts.accounts.push(entry.account);
-    save_accounts_for_region(region, &accounts)?;
+    let entry = trash[index].clone();
+    mutate_accounts_for_region(region, |accounts| {
+        if accounts
+            .accounts
+            .iter()
+            .any(|account| resolve_user_id(account) == user_id)
+        {
+            return Err("账号库中已存在该账号，无法恢复".into());
+        }
+        // 还原设备绑定（I-2 的逆操作）。
+        if let Some(device_id) = entry.device_id.clone() {
+            accounts
+                .device_bindings
+                .insert(user_id.to_string(), device_id);
+        }
+        accounts.accounts.push(entry.account.clone());
+        Ok(())
+    })?;
+    trash.remove(index);
     // 还原分组关系。
     if let Some(group_id) = entry.group_id.clone() {
         let groups_path = paths::groups_file_for_region(region);
@@ -907,17 +1044,18 @@ pub fn update(user_id: &str, name: Option<String>, raw_jwt: Option<String>) -> R
 ///
 /// **I-3**：换 JWT 可能换掉账号主体（`:543-546` 同步改 uid），此时**旧 uid 的绑定必须删掉**
 /// —— 它属于**旧账号**，留着就是错配；新 uid **不搬**旧绑定（旧设备的私钥对新账号不适用），
-/// 留空后续期回落活跃目录并留痕。uid 未变则绑定原样保留。
+/// 留空后续期回落活跃目录并留痕。uid 未变时，普通账号信息更新保留绑定；若手动替换了
+/// 已绑定账号的 JWT，则拒绝更新，因为该接口拿不到新凭据对应的设备身份。
 pub fn update_for(
     variant: TraeVariant,
     user_id: &str,
     name: Option<String>,
     raw_jwt: Option<String>,
 ) -> Result<(), String> {
-    let mut accounts = load_accounts_for(variant);
     let previous_uid = user_id.to_string();
-    let mut next_uid = previous_uid.clone();
-    {
+    mutate_accounts_for(variant, |accounts| {
+        let mut next_uid = previous_uid.clone();
+        let device_bindings = &accounts.device_bindings;
         let account = accounts
             .accounts
             .iter_mut()
@@ -933,21 +1071,30 @@ pub fn update_for(
         if let Some(raw_jwt) = raw_jwt {
             let raw_jwt = raw_jwt.trim().to_string();
             if !raw_jwt.is_empty() {
-                // JWT 可能换了账号：同步 uid，否则分组/积分/设备会错挂到旧 uid 上。
-                if let Some(uid) = jwt::user_id_of(&raw_jwt) {
-                    account.user_id = Some(uid.clone());
-                    next_uid = uid;
+                let uid = jwt::user_id_of(&raw_jwt)
+                    .filter(|uid| !uid.trim().is_empty())
+                    .ok_or("无法从 JWT 解析 UserID，请检查格式")?;
+                if uid == previous_uid
+                    && jwt::normalize(&raw_jwt) != jwt::normalize(&account.jwt)
+                    && device_bindings.contains_key(&previous_uid)
+                {
+                    return Err(
+                        "该账号已绑定设备，无法确认手动替换的 JWT 是否属于同一设备会话。为避免续期时使用错误设备凭证，请通过 OAuth 重新授权后更新账号。".into(),
+                    );
                 }
+                // JWT 可能换了账号：同步 uid，否则分组/积分/设备会错挂到旧 uid 上。
+                account.user_id = Some(uid.clone());
+                next_uid = uid;
                 account.jwt = raw_jwt;
             }
         }
         account.updated_at = Some(store::now_iso());
-    }
-    // I-3：uid 变了 ⇒ 旧绑定属于旧账号，删除（**不**搬给新 uid）。
-    if next_uid != previous_uid {
-        accounts.device_bindings.remove(&previous_uid);
-    }
-    save_accounts_for(variant, &accounts)
+        // I-3：uid 变了 ⇒ 旧绑定属于旧账号，删除（**不**搬给新 uid）。
+        if next_uid != previous_uid {
+            accounts.device_bindings.remove(&previous_uid);
+        }
+        Ok(())
+    })
 }
 
 /// 设置账号备注（**字段级**更新，按 uid 定位；按变体分家）。
@@ -975,17 +1122,18 @@ pub fn set_remark_for(
     user_id: &str,
     remark: Option<&str>,
 ) -> Result<(), String> {
-    let mut accounts = load_accounts_for(variant);
-    let account = accounts
-        .accounts
-        .iter_mut()
-        .find(|account| resolve_user_id(account) == user_id)
-        .ok_or("账号不存在")?;
-    account.remark = remark
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string);
-    save_accounts_for(variant, &accounts)
+    mutate_accounts_for(variant, |accounts| {
+        let account = accounts
+            .accounts
+            .iter_mut()
+            .find(|account| resolve_user_id(account) == user_id)
+            .ok_or("账号不存在")?;
+        account.remark = remark
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        Ok(())
+    })
 }
 
 /// 创建分组，返回新分组 ID（默认变体，兼容壳）。
@@ -1467,6 +1615,7 @@ fn build_refresh_variants(
 /// 同一套「唯一取值点」写法，二是让「绑定读得到 / 读不到」这条**可单测**
 /// （`refresh_jwt_for` 本体要发网络请求，测不动）。
 /// 「读到的值确实被传下去」由签名保证：`exchange_token_for` 必须收第三个实参。
+#[cfg(test)]
 fn bound_device_id(variant: TraeVariant, user_id: &str) -> Option<String> {
     load_accounts_for(variant)
         .device_bindings
@@ -1866,51 +2015,52 @@ pub fn login_with_exchanged_tokens_for(
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty());
 
-    let mut accounts = load_accounts_for(variant);
     let now = store::now_iso();
     let trimmed_name = display_name
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
 
-    let record = match accounts
-        .accounts
-        .iter_mut()
-        .find(|account| resolve_user_id(account) == uid)
-    {
-        Some(existing) => {
-            existing.jwt = exchanged_jwt.clone();
-            if let Some(token) = refresh_token {
-                existing.refresh_token = Some(token);
+    let record = mutate_accounts_for(variant, |accounts| {
+        let record = match accounts
+            .accounts
+            .iter_mut()
+            .find(|account| resolve_user_id(account) == uid)
+        {
+            Some(existing) => {
+                existing.jwt = exchanged_jwt.clone();
+                if let Some(token) = refresh_token.clone() {
+                    existing.refresh_token = Some(token);
+                }
+                existing.user_id = Some(uid.clone());
+                if let Some(name) = trimmed_name.clone() {
+                    existing.name = name;
+                }
+                existing.updated_at = Some(now.clone());
+                existing.clone()
             }
-            existing.user_id = Some(uid.clone());
-            if let Some(name) = trimmed_name {
-                existing.name = name;
+            None => {
+                let record = RawAccount {
+                    // 上游没给昵称时用 uid 尾 6 位兜底，与 `add_manual` 同一约定，
+                    // 保证列表里能区分多个「账号」。
+                    name: trimmed_name
+                        .clone()
+                        .unwrap_or_else(|| format!("账号{}", &uid[uid.len().saturating_sub(6)..])),
+                    user_id: Some(uid.clone()),
+                    jwt: exchanged_jwt.clone(),
+                    refresh_token: refresh_token.clone(),
+                    added_at: Some(now.clone()),
+                    updated_at: Some(now.clone()),
+                    remark: None,
+                };
+                accounts.accounts.push(record.clone());
+                record
             }
-            existing.updated_at = Some(now);
-            existing.clone()
-        }
-        None => {
-            let record = RawAccount {
-                // 上游没给昵称时用 uid 尾 6 位兜底，与 `add_manual` 同一约定，
-                // 保证列表里能区分多个「账号」。
-                name: trimmed_name
-                    .unwrap_or_else(|| format!("账号{}", &uid[uid.len().saturating_sub(6)..])),
-                user_id: Some(uid.clone()),
-                jwt: exchanged_jwt.clone(),
-                refresh_token,
-                added_at: Some(now.clone()),
-                updated_at: Some(now),
-                remark: None,
-            };
-            accounts.accounts.push(record.clone());
-            record
-        }
-    };
+        };
 
-    // 绑定**这次登录用的那台设备**：续期必须复用它签名（换设备/多候选目录时，
-    // 「活跃目录里的那一条」未必是这台）。
-    bind_device(&mut accounts, &uid, device_id);
-    save_accounts_for(variant, &accounts)?;
+        // OAuth 登录是明确建立新会话的路径，允许更新此账号的设备绑定。
+        bind_device(accounts, &uid, device_id);
+        Ok(record)
+    })?;
     Ok((record, exchanged_jwt))
 }
 
@@ -1935,7 +2085,15 @@ fn ensure_refreshed_uid_matches(expected: &str, actual: Option<&str>) -> Result<
 /// 两条同时成立才算：
 /// 1. **有 `refresh_token`** —— 没有它就没有可换的东西（代理抓取 / 手动粘贴得到的账号
 ///    只能重新登录），这一条同时回答了「能不能续期」；
-/// 2. **JWT 剩余有效期 ≤ [`TRAE_JWT_WARN_HOURS`]（24h），或解析不出 `exp`**。
+/// 2. **JWT 剩余有效期 ≤ [`TRAE_JWT_WARN_HOURS`]，或解析不出 `exp`**。
+///
+/// ## ★ 窗口必须同时盖住 refresh_token 的**闲置寿命**（issue #270）
+///
+/// refresh_token 有两条独立时钟：JWT 的 336h 剩余寿命，和上游对**长期未使用**的
+/// refresh_token 约 7 天的作废线。判据只跟着前者走，就等于「每轮换一次 JWT 才
+/// touch 一次 refresh_token」—— 而轮换节奏（窗口 240h ⇒ 96h 一次）必须**短于**闲置
+/// 作废线，否则账号会在两次续期之间自己死掉（2026-12-07 实测 4/7 个账号同时
+/// `20101/040012`）。窗口取值与实测依据见 [`TRAE_JWT_WARN_HOURS`] 的注释。
 ///
 /// ## ⚠️ 「解析不出 `exp`」按**需要续期**处理（不是「不用管」）
 ///
@@ -1983,7 +2141,13 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
         crate::modules::risk_control::admit_platform_request("trae", region_key, user_id)
             .await
             .map_err(|error| format!("风控准入拦截：{error}"))?;
-    let account = find_for(variant, user_id).ok_or("账号不存在")?;
+    // 凭据与设备绑定必须来自同一份锁内快照，避免 OAuth 重新授权恰好插在两次读取之间。
+    let snapshot = load_accounts_checked_for(variant)?;
+    let account = snapshot
+        .accounts
+        .into_iter()
+        .find(|account| resolve_user_id(account) == user_id)
+        .ok_or("账号不存在")?;
     let refresh_token = account
         .refresh_token
         .as_ref()
@@ -1991,7 +2155,7 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
         .ok_or("该账号无 refresh_token（抓取得到的账号不支持自动刷新），请重新获取 JWT")?
         .clone();
     // 绑定可能不存在（旧账号 / 刚换过 uid）—— 那正是回落分支存在的意义，不是错误。
-    let device_binding = bound_device_id(variant, user_id);
+    let device_binding = snapshot.device_bindings.get(user_id).cloned();
 
     let exchanged =
         match exchange_token_for(variant, &refresh_token, device_binding.as_deref()).await {
@@ -2020,17 +2184,28 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
                 // 显示「需重新登录」，而 `run_jwt_refresh_cycle` 读同一张表决定
                 // 「这一轮还要不要试」。
                 //
-                // 用 `SessionDead` 而不是新造一个类型：它本来就是「会话彻底失效、
-                // `until = -1` 永久」的语义，且**已带凭据指纹**（`credential_exp`）——
-                // 重新登录换成新 JWT 后 `exp` 变了，这条判定自动失效，无需任何
-                // 调用点配合。新造类型会让 `account_view` / 签到过滤 / 网关路由
-                // 三处都要各加一个分支。
+                // ## 为什么是 `RefreshDead` 而不是 `SessionDead`（issue #270 附记）
+                //
+                // 这里原来复用 `SessionDead`，理由是「`until = -1` 的语义一样，新造类型
+                // 要三处各加分支」。但两者证明的东西不同：
+                //
+                // - `SessionDead` = **会话**被上游作废（12153）—— 现在这份 JWT 也废了；
+                // - `RefreshDead` = **续期凭据**被作废（20101/040012）—— 这份 JWT 在
+                //   `exp` 之前照常可用，签到、走网关都还能用几天。
+                //
+                // 复用造成的后果（现场证据见 issue #270）：积分探测成功 → `should_thaw`
+                // 把这条终态记录**当证据清掉** → 卡片上「需重新登录」消失，可实际上
+                // refresh_token 已经死了、到期后必然掉线。用户看到的是绿的，直到某天
+                // 突然不可用 —— 比一直红着坏得多。
+                //
+                // 拆开之后：`should_thaw` 明确不认 `RefreshDead`（JWT 能用 ≠ 能续期），
+                // 而可用性语义（不禁用路由、照常签到）由各消费点按类型放行。
                 if error.terminal {
                     let credential_exp = jwt::parse(&account.jwt).exp_timestamp;
                     crate::modules::trae::credits::save_cooldown_with_credential_for(
                         variant,
                         user_id,
-                        "SessionDead",
+                        crate::modules::trae::credits::REFRESH_DEAD,
                         -1,
                         &refresh_error_message(&error),
                         credential_exp,
@@ -2043,7 +2218,15 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
     let info = jwt::parse(&new_jwt);
     ensure_refreshed_uid_matches(user_id, info.user_id.as_deref())?;
 
-    apply_refreshed_tokens_for(variant, user_id, &new_jwt, exchanged.refresh_token)?;
+    apply_refreshed_tokens_for(
+        variant,
+        user_id,
+        &account.jwt,
+        &refresh_token,
+        device_binding.as_deref(),
+        &new_jwt,
+        exchanged.refresh_token,
+    )?;
 
     store::append_log(
         &paths::checkin_log_file_for(variant),
@@ -2074,22 +2257,34 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
 fn apply_refreshed_tokens_for(
     variant: TraeVariant,
     user_id: &str,
+    expected_jwt: &str,
+    expected_refresh_token: &str,
+    expected_device_binding: Option<&str>,
     new_jwt: &str,
     rotated_refresh_token: Option<String>,
 ) -> Result<(), String> {
-    let mut accounts = load_accounts_for(variant);
-    let target = accounts
-        .accounts
-        .iter_mut()
-        .find(|account| resolve_user_id(account) == user_id)
-        .ok_or("账号不存在")?;
-    target.jwt = new_jwt.to_string();
-    if let Some(refresh_token) = rotated_refresh_token {
-        target.refresh_token = Some(refresh_token);
-    }
-    target.updated_at = Some(store::now_iso());
-    let refresh_token = target.refresh_token.clone();
-    save_accounts_for(variant, &accounts)?;
+    let refresh_token = mutate_accounts_for(variant, |accounts| {
+        let target = accounts
+            .accounts
+            .iter_mut()
+            .find(|account| resolve_user_id(account) == user_id)
+            .ok_or("账号不存在")?;
+        if target.jwt != expected_jwt
+            || target.refresh_token.as_deref() != Some(expected_refresh_token)
+            || accounts.device_bindings.get(user_id).map(String::as_str) != expected_device_binding
+        {
+            return Err(
+                "账号凭据或设备绑定在刷新期间已更新，已拒绝写回旧会话的刷新结果；请重新尝试刷新。"
+                    .into(),
+            );
+        }
+        target.jwt = new_jwt.to_string();
+        if let Some(refresh_token) = rotated_refresh_token {
+            target.refresh_token = Some(refresh_token);
+        }
+        target.updated_at = Some(store::now_iso());
+        Ok(target.refresh_token.clone())
+    })?;
 
     // 账号库刷新成功后，同步快照内同一 uid 的凭据副本，避免下次切换恢复旧 refresh token。
     // 不写正在运行的客户端目录：其 refresh token 由客户端自身持有并轮换。
@@ -2831,14 +3026,14 @@ mod tests {
     /// ★ 续期判据：**窗口内 + 有 refresh_token** 才算「需要续期」，且它与卡片标记同源。
     ///
     /// 可证伪性（逐条都有对应的错法）：
-    /// - 把 `<=` 写成 `<` 或拿掉窗口判断 ⇒ 「24h 内」/「25h 外」两条里必有一条红；
+    /// - 把 `<=` 写成 `<` 或拿掉窗口判断 ⇒ 窗口边界两条里必有一条红；
     /// - 漏掉 `has_refresh_token` ⇒ 「无 refresh_token」那条红（会去换一个换不了的东西）；
     /// - 把「解析不出 exp」当**不需要**续期（`.unwrap_or(false)`）⇒ 最后一条红
     ///   （凭据会在没人管的情况下过期）；
     /// - 卡片标记与判据**各写一份**（本仓库最常见的漂移）⇒ 第二条循环断言红。
     #[test]
     fn needs_jwt_refresh_is_the_single_predicate_for_window_and_token() {
-        let cases: [(RawAccount, bool, &str); 6] = [
+        let cases: [(RawAccount, bool, &str); 8] = [
             (
                 account_with(&jwt_expiring_in_hours("u", 1), Some("rt")),
                 true,
@@ -2850,17 +3045,25 @@ mod tests {
                 "23h（窗口内）",
             ),
             (
-                account_with(&jwt_expiring_in_hours("u", 71), Some("rt")),
+                account_with(&jwt_expiring_in_hours("u", 113), Some("rt")),
                 true,
-                "71h（窗口内：2026-12-01 起窗口由 24h 前移到 72h）",
+                "113h（仍早于 Trae 客户端约 112h 的本地刷新红线）",
             ),
             (
-                // ★ 边界另一侧：73h 在 72h 窗口**外**，不白打上游。
-                //   这条与上一条一起把窗口钉死在 (71h, 73h] 之间 —— 改成别的值
-                //   （例如退回 24h）会让上面 71h 那条立刻变红。
-                account_with(&jwt_expiring_in_hours("u", 73), Some("rt")),
+                account_with(&jwt_expiring_in_hours("u", 167), Some("rt")),
+                true,
+                "167h（窗口内）",
+            ),
+            (
+                account_with(&jwt_expiring_in_hours("u", 239), Some("rt")),
+                true,
+                "239h（240h 窗口内 ⇒ 距上次轮换约 97h）",
+            ),
+            (
+                // ★ 边界另一侧：241h 在 240h 窗口外，不白打上游。
+                account_with(&jwt_expiring_in_hours("u", 241), Some("rt")),
                 false,
-                "73h（窗口外，不白打上游）",
+                "241h（窗口外，不白打上游）",
             ),
             (
                 account_with(&jwt_expiring_in_hours("u", 1), None),
@@ -3487,7 +3690,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         );
     }
 
-    /// ★ 终态失效必须**一路走到卡片**：终态 → 落 `SessionDead` 冷却 → 卡片显示
+    /// ★ 终态失效必须**一路走到卡片**：终态 → 落 `RefreshDead` 冷却 → 卡片显示
     /// 「需重新登录」；换成新凭据后自动消失。
     ///
     /// ## 这条测试钉的是哪件事
@@ -3496,9 +3699,13 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
     /// 各失败 26 / 23 轮、**0 成功**，而界面上没有任何提示 —— 因为失败被归成
     /// 「暂时失败」，从未落到冷却表。用户只能自己某天发现账号不能用了。
     ///
-    /// 改造后 `refresh_jwt_for` 在 `terminal` 时写一条 `SessionDead`（`until = -1`
+    /// 改造后 `refresh_jwt_for` 在 `terminal` 时写一条 `RefreshDead`（`until = -1`
     /// ⇒ 9_999_999_999）并带**凭据指纹**。本测试用同样的形状构造那条记录，断言
     /// 卡片确实把它读成「需重新登录」。
+    ///
+    /// ★ issue #270 附记：类型从 `SessionDead` 改成 `RefreshDead` —— 记录的是
+    /// 「续期凭据死了」，不是「会话死了」。两者在卡片上都是「需重新登录」，
+    /// 但可用性不同：`RefreshDead` 不禁止签到、不摘出网关账号池。
     ///
     /// 可证伪性：若 `account_view` 的冷却过滤条件被放宽/收紧到看不见这条记录，
     /// 第一条断言立刻变红；若指纹机制失效，第二条（换凭据后应消失）会红。
@@ -3507,10 +3714,10 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         let old_exp = 1_700_000_000_i64;
         let account = account_with(&jwt_with_exp("u", old_exp), Some("rt"));
 
-        // `save_cooldown_with_credential_for(.., "SessionDead", -1, ..)` 写出的形状：
+        // `save_cooldown_with_credential_for(.., REFRESH_DEAD, -1, ..)` 写出的形状：
         // `until = 9_999_999_999`（-1 的语义，见 credits.rs）、`credential_exp = Some(旧 exp)`。
         let dead = crate::modules::trae::credits::CooldownEntry {
-            error_type: "SessionDead".into(),
+            error_type: crate::modules::trae::credits::REFRESH_DEAD.into(),
             until: 9_999_999_999,
             reason:
                 "refresh_token 已失效（code=20101/040012: Token 无效）—— 重试无效，请重新登录该账号"
@@ -3535,7 +3742,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         );
         assert_eq!(
             view.get("cooldownType").and_then(Value::as_str),
-            Some("SessionDead"),
+            Some(crate::modules::trae::credits::REFRESH_DEAD),
             "终态失效必须在卡片上显示为需重新登录: {view}"
         );
         assert!(
@@ -3663,9 +3870,10 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         with_temp_home(|| {
             let variant = TraeVariant::TraeWork;
             let uid = "3333333333333333";
+            let initial_jwt = make_jwt(uid);
             login_with_exchanged_tokens_for(
                 variant,
-                make_jwt(uid),
+                initial_jwt.clone(),
                 Some("rt-old".into()),
                 None,
                 None,
@@ -3673,8 +3881,16 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             .expect("造账号不应失败");
 
             // 上游轮换了 refresh token ⇒ 必须覆盖。
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), Some("rt-new".into()))
-                .expect("写回不应失败");
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                &initial_jwt,
+                "rt-old",
+                None,
+                &make_jwt(uid),
+                Some("rt-new".into()),
+            )
+            .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
             assert_eq!(
                 stored.refresh_token.as_deref(),
@@ -3683,7 +3899,17 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             );
 
             // 上游没轮换（None）⇒ **保留**旧值，不得清空。
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None).expect("写回不应失败");
+            let expected_jwt = stored.jwt.clone();
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                &expected_jwt,
+                "rt-new",
+                None,
+                &make_jwt(uid),
+                None,
+            )
+            .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
             assert_eq!(
                 stored.refresh_token.as_deref(),
@@ -4081,11 +4307,73 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         );
     }
 
-    /// 取不到设备身份时**不得**把既有绑定清空 —— 宁可留旧值（下次续期仍可能对），
-    /// 也不要用一个空值把本来正确的绑定抹掉（那会让续期静默退回「猜活跃目录」）。
+    /// Metadata-only edits are legitimate snapshot updates. Rejecting them as a
+    /// concurrent credential change makes normal account management unusable.
+    #[test]
+    fn snapshot_save_allows_metadata_edit_without_changing_credentials_or_binding() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let mut initial = load_accounts_for(variant);
+            initial.accounts.push(raw("u-meta", "Old name"));
+            initial.accounts[0].remark = Some("old remark".into());
+            initial
+                .device_bindings
+                .insert("u-meta".into(), "dev-bound".into());
+            save_accounts_for(variant, &initial).expect("seed account");
+
+            let mut edited = load_accounts_for(variant);
+            edited.accounts[0].name = "New name".into();
+            edited.accounts[0].remark = Some("new remark".into());
+            edited.accounts[0].updated_at = Some(store::now_iso());
+            save_accounts_for(variant, &edited)
+                .expect("metadata changes must not be mistaken for stale credentials");
+
+            let stored = load_accounts_for(variant);
+            assert_eq!(stored.accounts[0].name, "New name");
+            assert_eq!(stored.accounts[0].remark.as_deref(), Some("new remark"));
+            assert_eq!(
+                stored.device_bindings.get("u-meta").map(String::as_str),
+                Some("dev-bound")
+            );
+        });
+    }
+
+    /// A genuinely stale credential must still fail closed.
+    #[test]
+    fn snapshot_save_rejects_stale_credentials() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let mut initial = load_accounts_for(variant);
+            initial.accounts.push(raw("u-creds", "Stable name"));
+            initial
+                .device_bindings
+                .insert("u-creds".into(), "dev-bound".into());
+            save_accounts_for(variant, &initial).expect("seed account");
+
+            let mut stale = load_accounts_for(variant);
+            // Credential rotations are incremental writes in production; the
+            // complete-snapshot API intentionally cannot advance a binding itself.
+            mutate_accounts_for(variant, |newer| {
+                if let Some(account) = newer
+                    .accounts
+                    .iter_mut()
+                    .find(|account| resolve_user_id(account) == "u-creds")
+                {
+                    account.jwt = "jwt-newer".into();
+                }
+                Ok(())
+            })
+            .expect("write newer credential snapshot");
+
+            stale.accounts[0].jwt = "jwt-stale".into();
+            assert!(save_accounts_for(variant, &stale).is_err());
+            assert_eq!(load_accounts_for(variant).accounts[0].jwt, "jwt-newer");
+        });
+    }
+    /// 有既有绑定但取不到设备身份时必须拒绝导入，不能把无法验证的凭据覆盖到绑定账号。
     #[cfg(windows)]
     #[test]
-    fn import_local_for_keeps_the_existing_binding_when_device_identity_is_missing() {
+    fn import_local_for_rejects_existing_binding_when_device_identity_is_missing() {
         let env = crate::modules::trae::test_support::TempEnv::empty();
         // 有登录态，但**一条 `icube-dc` 都没有**（客户端从未注册设备身份）。
         let grid = work_grid_with_devices(&env, &[(true, true, true), (false, false, false)], &[]);
@@ -4095,13 +4383,17 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         file.device_bindings.insert(uid.clone(), "dev-old".into());
         save_accounts_for(TraeVariant::TraeWork, &file).expect("造绑定");
 
-        import_local_for(TraeVariant::TraeWork).expect("有登录态时导入必须成功");
+        assert!(
+            import_local_for(TraeVariant::TraeWork).is_err(),
+            "有既有设备绑定但无法读取本机身份时必须拒绝覆盖"
+        );
 
         assert_eq!(
             bound_device_id(TraeVariant::TraeWork, &uid).as_deref(),
             Some("dev-old"),
-            "取不到设备身份时不得清空既有绑定"
+            "拒绝导入时必须保留既有绑定"
         );
+        assert!(load_accounts_for(TraeVariant::TraeWork).accounts.is_empty());
     }
 
     /// ★【T13-4 ④】`refresh_jwt_for` 的设备身份来自**账号绑定**（唯一取值点 [`bound_device_id`]）。
@@ -4301,9 +4593,11 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             );
 
             // 只清一条线，另一条不得受影响。
-            let mut work = load_accounts_for(TraeVariant::TraeWork);
-            work.device_bindings.remove("same-uid");
-            save_accounts_for(TraeVariant::TraeWork, &work).expect("清 TraeWork 绑定");
+            mutate_accounts_for(TraeVariant::TraeWork, |work| {
+                work.device_bindings.remove("same-uid");
+                Ok(())
+            })
+            .expect("清 TraeWork 绑定");
 
             assert_eq!(bound_device_id(TraeVariant::TraeWork, "same-uid"), None);
             assert_eq!(
