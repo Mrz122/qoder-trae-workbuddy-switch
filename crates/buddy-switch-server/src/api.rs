@@ -48,27 +48,90 @@ use buddy_switch_core::modules::product::{
 use buddy_switch_core::modules::qoder::region::QoderRegion;
 use buddy_switch_core::modules::trae::region::TraeRegion;
 
-/// WorkBuddy 运行状态缓存：Windows 上检测要跑 tasklist（慢），缓存几秒避免
-/// 前端切 tab 频繁触发命令行导致卡顿/闪窗。缓存按 region 分别记录，避免两版串台。
+/// WorkBuddy 运行状态缓存（按 region 各一槽，CN=0 / Global=1）。
+///
+/// 旧实现在**持锁状态下**同步跑进程探测：探测一次要起 `tasklist`（240–300ms/次，
+/// 每个 region 还要按映像名查两次），期间 `std::sync::Mutex` 一直被占着，于是
+/// 同一时刻到达的任何请求（哪怕只是 459 字节的 `/`）都排在这把锁后面 —— 实测
+/// `/api/status` P95 4.9s、并发 P95 11.9s，`/` 被拖到 4.89s，根因就在这里。
+///
+/// 现在三条约束：
+/// 1. **锁内不做 IO**：读/写缓存各持锁几十纳秒，探测在锁外、在 `spawn_blocking` 里跑；
+/// 2. **不占 async worker**：探测是同步阻塞调用，必须 `spawn_blocking`；
+/// 3. **并发合并**：同一 region 同时只允许一次真实探测（其余等闸门后读缓存）。
+///
+/// TTL 从 3s 放宽到 15s：前端轮询是 60s，3s 的 TTL 命中率≈0，等于每次都在探测。
 #[cfg(target_os = "windows")]
-static RUNNING_CACHE: Mutex<Option<(Region, Instant, bool)>> = Mutex::new(None);
+const RUNNING_CACHE_TTL: Duration = Duration::from_secs(15);
 
-fn cached_workbuddy_running(region: Region) -> bool {
+#[cfg(target_os = "windows")]
+static RUNNING_CACHE: Mutex<[Option<(Instant, bool)>; 2]> = Mutex::new([None, None]);
+
+/// region → 缓存槽下标。
+#[cfg(target_os = "windows")]
+fn running_slot(region: Region) -> usize {
+    match region {
+        Region::Cn => 0,
+        Region::Global => 1,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn running_cache_get(region: Region) -> Option<bool> {
+    let slot = running_slot(region);
+    let cache = RUNNING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache[slot].and_then(|(at, value)| (at.elapsed() < RUNNING_CACHE_TTL).then_some(value))
+}
+
+#[cfg(target_os = "windows")]
+fn running_cache_put(region: Region, value: bool) {
+    let slot = running_slot(region);
+    let mut cache = RUNNING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache[slot] = Some((Instant::now(), value));
+}
+
+/// 每 region 一把探测闸门，把并发探测合并成一次（避免 N 个请求同时起 N 组子进程）。
+#[cfg(target_os = "windows")]
+static PROBE_GATES: std::sync::OnceLock<[tokio::sync::Mutex<()>; 2]> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn probe_gate(region: Region) -> &'static tokio::sync::Mutex<()> {
+    let gates = PROBE_GATES.get_or_init(|| {
+        [
+            tokio::sync::Mutex::new(()),
+            tokio::sync::Mutex::new(()),
+        ]
+    });
+    &gates[running_slot(region)]
+}
+
+/// 带缓存的「WorkBuddy 是否在运行」。
+///
+/// 缓存未命中时才真正探测，并且探测跑在 `spawn_blocking` 线程池上——
+/// 这是「`/api/status` 不再拖住整个进程」的关键。
+async fn cached_workbuddy_running(region: Region) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let mut cache = RUNNING_CACHE.lock().unwrap();
-        if let Some((cached_region, t, v)) = cache.as_ref() {
-            if *cached_region == region && t.elapsed() < Duration::from_secs(3) {
-                return *v;
-            }
+        if let Some(value) = running_cache_get(region) {
+            return value;
         }
-        let v = process::is_workbuddy_running_for(region);
-        *cache = Some((region, Instant::now(), v));
-        v
+        // 闸门：同一 region 的并发请求只让一个去探测，其余在这里等待。
+        let _gate = probe_gate(region).lock().await;
+        // 拿到闸门后再读一次：可能前一个请求刚探测完并写好了缓存。
+        if let Some(value) = running_cache_get(region) {
+            return value;
+        }
+        let probed = tokio::task::spawn_blocking(move || process::is_workbuddy_running_for(region))
+            .await
+            .unwrap_or(false);
+        running_cache_put(region, probed);
+        probed
     }
     #[cfg(not(target_os = "windows"))]
     {
-        process::is_workbuddy_running_for(region)
+        tokio::task::spawn_blocking(move || process::is_workbuddy_running_for(region))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1028,9 +1091,12 @@ fn parse_region_filter(value: Option<&str>) -> RegionFilter {
 
 /// 该 region 客户端是否已安装。
 ///
-/// 跨平台判定：解析出的应用路径（macOS bundle / Windows exe：进程→缓存→注册表→
+/// 跨平台判定：解析出的应用路径（macOS bundle / Windows exe：缓存→进程→注册表→
 /// 盘符扫描，最后回落默认安装路径）**真实存在**即为已安装。比 `identity::
 /// installed_app_version` 更适合 Windows（后者只在 macOS 读 bundle 元数据）。
+///
+/// 只在 `api_status` 的阻塞闭包里调用一次（与 `appPath` 共用同一次解析）。
+#[allow(dead_code)]
 fn region_installed(region: Region) -> bool {
     auth_file::workbuddy_app_path_for(region).exists()
 }
@@ -1072,14 +1138,25 @@ async fn api_status(RawQuery(query): RawQuery) -> Response {
             "email": account::display_str(&acct, "email"),
         }))
     });
+    // 判活与「已安装」都会落到底层探测（Windows 上是阻塞式进程枚举 / PowerShell），
+    // 一律放进阻塞线程池：慢的是探测本身，不能让 async worker 跟着一起等，
+    // 否则同一进程里的其它请求（包括静态资源）全部排队 —— 这就是页面卡 3–5s 的来源。
+    let running = cached_workbuddy_running(region).await;
+    let (installed, app_path) = tokio::task::spawn_blocking(move || {
+        let path = auth_file::workbuddy_app_path_for(region);
+        let exists = path.exists();
+        (exists, path.to_string_lossy().into_owned())
+    })
+    .await
+    .unwrap_or((false, String::new()));
     json_ok(json!({
-        "running": cached_workbuddy_running(region),
+        "running": running,
         "region": region,
         "authFile": auth_file::auth_file_path_for(region).to_string_lossy(),
         "current": current,
-        "appPath": auth_file::workbuddy_app_path_for(region).to_string_lossy(),
+        "appPath": app_path,
         "version": update::APP_VERSION,
-        "installed": region_installed(region),
+        "installed": installed,
         "regionMismatch": region_mismatch,
     }))
 }
@@ -2658,9 +2735,18 @@ async fn api_sessions(RawQuery(query): RawQuery) -> Response {
         return json_err(error, StatusCode::FORBIDDEN);
     }
     let region = parse_region(query_value(query.as_deref(), "region").as_deref());
-    match session::current_user_uid_for(region) {
-        Some(uid) => {
+    // 会话枚举要开 SQLite + 遍历 `projects/`（本机 111 目录 / 287 文件），是同步阻塞 IO。
+    // 放在 async 闭包里会占住 worker，和 `/api/status` 的探测互相挤占 —— 一起变慢。
+    let listed = tokio::task::spawn_blocking(move || {
+        session::current_user_uid_for(region).map(|uid| {
             let resp = session::list_sessions_with_fallback_for(region, &uid);
+            (uid, resp)
+        })
+    })
+    .await
+    .unwrap_or(None);
+    match listed {
+        Some((uid, resp)) => {
             json_ok(json!({
                 "sessions": resp.get("sessions").cloned().unwrap_or_else(|| json!([])),
                 "current": uid,

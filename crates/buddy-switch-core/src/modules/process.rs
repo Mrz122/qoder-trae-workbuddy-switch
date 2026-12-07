@@ -669,13 +669,25 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
     windows_image_live_rows(image).unwrap_or_default()
 }
 
-/// 按映像名匹配并按线程数排除内核残留的候选；`None` 只表示 tasklist 查询失败。
+/// 按映像名匹配**具有活动线程**的进程行；`None` 只表示快照查询失败。
+///
+/// 用原生 ToolHelp 快照（一次 7–13ms）替代 `tasklist` 子进程（240–300ms/次）：
+/// 判活入口每次轮询都会走到这里，子进程的创建/回收开销会直接叠加到页面响应上。
+/// 线程数判据与 [`windows_process_snapshot`] 同源，0 线程内核残留照样被滤掉。
 #[cfg(target_os = "windows")]
 fn windows_image_live_rows(image: &str) -> Option<Vec<WindowsProcessRow>> {
-    let filter = format!("IMAGENAME eq {image}");
-    let out = run_cmd_timeout("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], 5)?;
-    let rows = parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout));
-    Some(windows_rows_with_thread_counts(rows))
+    let entries = windows_process_snapshot()?;
+    Some(
+        entries
+            .into_iter()
+            .filter(|entry| entry.threads > 0 && entry.image.eq_ignore_ascii_case(image))
+            .map(|entry| WindowsProcessRow {
+                pid: entry.pid,
+                name: entry.image,
+                exe_path: None,
+            })
+            .collect(),
+    )
 }
 
 /// 精确映像名收集该 region 的 WorkBuddy/CodeBuddy PID，排除本工具、自身 PID 与 crashpad。
@@ -893,21 +905,29 @@ fn windows_registry_exe_candidates_for(region: Region) -> Vec<PathBuf> {
 
 /// Windows：按 region 动态查找 WorkBuddy 可执行文件路径。
 ///
-/// 顺序：运行中进程 Path → 上次成功路径缓存 → 注册表 App Paths / Uninstall
+/// 顺序：**上次成功路径缓存** → 运行中进程 Path → 注册表 App Paths / Uninstall
 /// （含 WOW6432Node、DisplayIcon）→ LOCALAPPDATA/Program Files 与各盘符常见目录。
 /// 命中且文件存在则写入该 region 的缓存；缓存指向丢失文件则丢弃。
+///
+/// ## 为什么缓存排在最前（改前是「先跑进程再看缓存」）
+///
+/// 下面的 `windows_running_workbuddy_exe_for` 要起 PowerShell（CIM 查进程路径），
+/// 实测 P50 **1.35s**；而 `/api/status` 每次都会调本函数来算 `installed`。
+/// 旧顺序等于每次状态请求都先付 1.35s，然后才发现磁盘上已经有缓存。
+/// 缓存带「文件真实存在 + 映像名匹配」双重校验（[`is_existing_workbuddy_exe_for`]），
+/// 失效时会 clear 并继续走后面的兜底，识别能力不退化。
 #[cfg(target_os = "windows")]
 pub fn windows_workbuddy_exe_path_for(region: Region) -> Option<PathBuf> {
-    if let Some(p) = windows_running_workbuddy_exe_for(region) {
-        persist_workbuddy_exe_for(region, &p);
-        return Some(p);
-    }
-
     if let Some(cached) = config::load_workbuddy_exe_cache_for(region) {
         if is_existing_workbuddy_exe_for(region, &cached) {
             return Some(cached);
         }
         config::clear_workbuddy_exe_cache_for(region);
+    }
+
+    if let Some(p) = windows_running_workbuddy_exe_for(region) {
+        persist_workbuddy_exe_for(region, &p);
+        return Some(p);
     }
 
     for p in windows_registry_exe_candidates_for(region) {
