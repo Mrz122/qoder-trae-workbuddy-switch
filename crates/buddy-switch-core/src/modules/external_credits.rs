@@ -17,6 +17,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DOUBAO_DETAIL: &str = "https://www.doubao.com/alice/ug/campaign/v3/detail/";
 const LOOMY_RECORDS: &str =
     "https://loomyad.xunfei.cn/api/v1/points/records?pageNo=1&pageSize=1&recordType=all";
+// Loomy 2.0（workspace 协议）用网站会话 Cookie，旧版 token 端点不再返回余额。
+const LOOMY_WORKSPACE_SUMMARY: &str =
+    "https://loomy.xunfei.cn/api/workspace/auth/points-summary";
 const RACCOON_BALANCE: &str = "https://xiaohuanxiong.com/api/web/points/v1/balance";
 const RACCOON_REFRESH: &str = "https://xiaohuanxiong.com/api/web/auth/v1/refresh";
 
@@ -482,6 +485,32 @@ async fn fetch_doubao(client: &Client, account: &Account) -> Result<Balance, Str
 }
 
 async fn fetch_loomy(client: &Client, account: &Account) -> Result<Balance, String> {
+    // 2.0：workspace 网站会话，Cookie 携带；成功则直接返回，失败回退旧版 token 端点。
+    let workspace = client
+        .get(LOOMY_WORKSPACE_SUMMARY)
+        .header(header::COOKIE, format!("loomy_web_session={}", account.credential))
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await;
+    if let Ok(response) = workspace {
+        if response.status().is_success() {
+            if let Ok(body) = body_json(response, "Loomy").await {
+                if body.get("success").and_then(Value::as_bool) == Some(true) {
+                    if let Some(data) = body.get("data") {
+                        let permanent =
+                            number(data.get("permanent")).unwrap_or(0.0);
+                        let daily = number(data.get("daily"));
+                        let remaining = permanent + daily.unwrap_or(0.0);
+                        return Ok(Balance {
+                            remaining,
+                            daily_remaining: daily,
+                            unit: "积分",
+                        });
+                    }
+                }
+            }
+        }
+    }
     let response = client
         .get(LOOMY_RECORDS)
         .header("token", &account.credential)

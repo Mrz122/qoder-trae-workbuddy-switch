@@ -509,7 +509,7 @@ export function ExternalCreditSources({ lockedProvider, lowBalanceThreshold = 0,
       align: "right",
       render: (account) => (
         <span className="tabular-nums">
-          {account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${account.unit ?? t("externalPlatforms.unit.credits")}`}
+          {account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${account.provider === "doubao" ? t("externalPlatforms.unit.doubaoPoints") : (account.unit ?? t("externalPlatforms.unit.credits"))}`}
         </span>
       ),
     },
@@ -538,7 +538,7 @@ export function ExternalCreditSources({ lockedProvider, lowBalanceThreshold = 0,
       </div>
       <div className="shrink-0 text-right">
         <div className="text-sm font-semibold tabular-nums">{account.remaining == null ? "—" : formatCredits(account.remaining)}</div>
-        <div className="text-[10px] text-muted-foreground">{account.unit ?? t("externalPlatforms.unit.credits")}</div>
+        <div className="text-[10px] text-muted-foreground">{account.provider === "doubao" ? t("externalPlatforms.unit.doubaoPoints") : (account.unit ?? t("externalPlatforms.unit.credits"))}</div>
       </div>
       <Button size="icon" variant="ghost" aria-label={`${t("wbStats.externalCredit.remove")} ${account.name}`} onClick={() => setRemoveTarget(account)}><Trash2 /></Button>
     </div>

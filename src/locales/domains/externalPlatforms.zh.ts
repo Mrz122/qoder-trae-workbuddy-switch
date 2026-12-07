@@ -138,6 +138,7 @@ export const zh = {
   "externalPlatforms.settings.lowBalanceHelp": "余额低于该值时在概览、账号和用量页面标记；设为 0 可关闭。",
   "externalPlatforms.settings.saved": "平台设置已保存",
   "externalPlatforms.unit.credits": "积分",
+  "externalPlatforms.unit.doubaoPoints": "累计点数",
   "externalPlatforms.auth.doubao": "豆包网页 Cookie",
   "externalPlatforms.auth.loomy": "Loomy session token",
   "externalPlatforms.auth.raccoon": "小浣熊 xhx_token 或 Cookie",

@@ -35,7 +35,7 @@ import type { BalancePoint } from "@/lib/usage-charts";
 import { dateKey, usageWindowBounds, type UsageWindow } from "@/lib/usage-window";
 
 const PROVIDER_DETAILS: Record<api.ExternalCreditProvider, { unit: TranslationKey; auth: TranslationKey }> = {
-  doubao: { unit: "externalPlatforms.unit.credits", auth: "externalPlatforms.auth.doubao" },
+  doubao: { unit: "externalPlatforms.unit.doubaoPoints", auth: "externalPlatforms.auth.doubao" },
   loomy: { unit: "externalPlatforms.unit.credits", auth: "externalPlatforms.auth.loomy" },
   raccoon: { unit: "externalPlatforms.unit.credits", auth: "externalPlatforms.auth.raccoon" },
 };
@@ -639,7 +639,7 @@ function ExternalProviderBody({ destination, provider }: { destination: External
           <aside className="flex w-full flex-col gap-4 lg:w-[290px] lg:shrink-0">
             <Card className="gap-0 overflow-hidden py-0">
               <div className="flex items-center border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.overview.accountsSummary")}</h2><div className="grow" /><Button size="sm" variant="ghost" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("nav.accounts")}</Button></div>
-              {loading ? <div className="space-y-2 p-3" aria-busy="true"><Skeleton className="h-8 w-full" /><Skeleton className="h-8 w-full" /></div> : accounts.length ? <div className="divide-y">{accounts.slice(0, 5).map((account) => <div key={account.id} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"><span className="flex min-w-0 items-center gap-2 truncate">{isLow(account) ? <AlertTriangle className="size-3.5 shrink-0 text-amber-500" /> : null}{account.name}</span><span className="shrink-0 tabular-nums font-medium">{account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${account.unit ?? t(PROVIDER_DETAILS[provider].unit)}`}</span></div>)}</div> : <EmptyState icon={Users} title={t("wbStats.externalCredit.empty")} description={t("externalPlatforms.overview.description")} action={accountShortcut} />}
+              {loading ? <div className="space-y-2 p-3" aria-busy="true"><Skeleton className="h-8 w-full" /><Skeleton className="h-8 w-full" /></div> : accounts.length ? <div className="divide-y">{accounts.slice(0, 5).map((account) => <div key={account.id} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"><span className="flex min-w-0 items-center gap-2 truncate">{isLow(account) ? <AlertTriangle className="size-3.5 shrink-0 text-amber-500" /> : null}{account.name}</span><span className="shrink-0 tabular-nums font-medium">{account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${provider === "doubao" ? t(PROVIDER_DETAILS[provider].unit) : (account.unit ?? t(PROVIDER_DETAILS[provider].unit))}`}</span></div>)}</div> : <EmptyState icon={Users} title={t("wbStats.externalCredit.empty")} description={t("externalPlatforms.overview.description")} action={accountShortcut} />}
             </Card>
             <Card className="gap-0 overflow-hidden py-0"><div className="border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.overview.capabilities")}</h2></div><div className="flex flex-wrap gap-1.5 p-3">{[t("externalPlatforms.overview.capability.credits"), t("externalPlatforms.overview.capability.gateway"), t("externalPlatforms.overview.capability.requestLog")].map((label) => <span key={label} className="rounded-md border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">{label}</span>)}</div></Card>
           </aside>

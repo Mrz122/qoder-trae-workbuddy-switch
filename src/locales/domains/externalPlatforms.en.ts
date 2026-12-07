@@ -138,6 +138,7 @@ export const en = {
   "externalPlatforms.settings.lowBalanceHelp": "Balances below this value are marked on Overview, Accounts, and Usage. Set to 0 to disable.",
   "externalPlatforms.settings.saved": "Provider settings saved",
   "externalPlatforms.unit.credits": "credits",
+  "externalPlatforms.unit.doubaoPoints": "cumulative points",
   "externalPlatforms.auth.doubao": "Doubao web Cookie",
   "externalPlatforms.auth.loomy": "Loomy session token",
   "externalPlatforms.auth.raccoon": "Raccoon xhx_token or Cookie",
