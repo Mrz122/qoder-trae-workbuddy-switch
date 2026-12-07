@@ -42,6 +42,7 @@
 | 想知道某功能当初为什么这么做 | [`specs/DECISIONS.md`](specs/DECISIONS.md)（D1–D46） |
 | 加新交互（先原型、后代码） | [`prototype/`](prototype/) → `index.html` 可直接打开 |
 | 账号页「客户端限流」怎么和网关「限流探测」联动（同一份数据 + 两处入口） | [`prototype/limit-link-proto.html`](prototype/limit-link-proto.html)（可点设计稿，**已落地**）+ [`prototype/verify-limit-link.mjs`](prototype/verify-limit-link.mjs)（34 条行为校验）+ [`specs/MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) §5.9（口径） |
+| 页面 / 列表打开慢，想优化管理面响应速度 | [`superpowers/plans/2026-12-07-management-plane-latency.md`](superpowers/plans/2026-12-07-management-plane-latency.md)（**待拍板**：`/api/status` 的阻塞探测拖住整个进程 + `/api/sessions` 全量枚举） |
 | 查这版改了什么 | [`releases/`](releases/)（最新：[`v2026.12.20352`](releases/v2026.12.20352.md)） |
 
 ---
