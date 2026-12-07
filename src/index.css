@@ -5,7 +5,11 @@
 
 :root {
   color-scheme: light;
-  --background: oklch(1 0 0);
+  /* ★ 2026-12-07 UI 打磨：画布由纯白改为**带一丝品牌绿的浅灰**（L 0.985 / C 0.003 / H 165）。
+     纯白画布 + 纯白卡片 = 卡片只能靠描边存在，观感发平；给画布一档极浅的底色后，
+     白卡自然浮起，且不需要加大阴影（阴影一重就有"浮夸"感，与瑞士极简方向相反）。
+     ⚠️ 只动背景一档：`--card` 仍是纯白，正文对比度不受影响（4.5:1 门槛由 `--foreground` 保证）。 */
+  --background: oklch(0.985 0.003 165);
   --foreground: oklch(0.21 0.01 264);
   --card: oklch(1 0 0);
   /**
@@ -64,7 +68,7 @@
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
   --radius: 0.75rem;
-  --sidebar: oklch(0.973 0.003 264);
+  --sidebar: oklch(0.972 0.005 165);
   --sidebar-foreground: oklch(0.24 0.01 264);
   --sidebar-primary: oklch(0.725 0.133 163.03);
   --sidebar-primary-foreground: oklch(0.99 0.002 247.839);
